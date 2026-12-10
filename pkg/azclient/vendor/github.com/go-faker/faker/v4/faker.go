@@ -118,6 +118,10 @@ type mapperTagCustom struct {
 	sync.Map
 }
 
+// builtinProvider is a provider that the package registers itself, with storeBuiltin. The providers that AddProvider
+// registers are plain functions, so a tag keeps its builtinProvider until RemoveProvider and AddProvider replace it
+type builtinProvider interfaces.TaggedFunction
+
 func (m *mapperTagCustom) Load(key string) (interfaces.TaggedFunction, bool) {
 	mappedTagFunc, ok := m.Map.Load(key)
 	if !ok {
@@ -131,11 +135,25 @@ func (m *mapperTagCustom) Load(key string) (interfaces.TaggedFunction, bool) {
 	if ok {
 		return tagPureFunc, ok
 	}
+	if builtin, ok := mappedTagFunc.(builtinProvider); ok {
+		return interfaces.TaggedFunction(builtin), true
+	}
 	return nil, false
 }
 
 func (m *mapperTagCustom) Store(key string, taggedFunc interfaces.TaggedFunction) {
 	m.Map.Store(key, taggedFunc)
+}
+
+func (m *mapperTagCustom) storeBuiltin(key string, taggedFunc interfaces.TaggedFunction) {
+	m.Map.Store(key, builtinProvider(taggedFunc))
+}
+
+// hasBuiltin reports whether the provider of the tag is still the one that the package registered
+func (m *mapperTagCustom) hasBuiltin(key string) bool {
+	mappedTagFunc, _ := m.Map.Load(key)
+	_, ok := mappedTagFunc.(builtinProvider)
+	return ok
 }
 
 var defaultTag = sync.Map{}
@@ -203,8 +221,9 @@ func initDefaultTag() {
 var mapperTag = mapperTagCustom{}
 
 func initMapperTagDefault() {
-	mapperTag.Store(CreditCardType, GetPayment().CreditCardType)
-	mapperTag.Store(CreditCardNumber, GetPayment().CreditCardNumber)
+	// the cc_type and cc_number fields of a struct are one card only while these two are the providers of the tags
+	mapperTag.storeBuiltin(CreditCardType, GetPayment().CreditCardType)
+	mapperTag.storeBuiltin(CreditCardNumber, GetPayment().CreditCardNumber)
 	mapperTag.Store(CountryInfoTag, GetAddress().CountryInfo)
 	mapperTag.Store(LATITUDE, GetAddress().Latitude)
 	mapperTag.Store(LONGITUDE, GetAddress().Longitude)
@@ -269,8 +288,6 @@ func init() {
 	findLangReg, _ = regexp.Compile("lang=[a-z]{3}")
 	findLenReg, _ = regexp.Compile(`len=\d+`)
 	findSliceLenReg, _ = regexp.Compile(`slice_len=\d+`)
-
-	randNameFlag = rand.Intn(100) // for person
 }
 
 func init() {
@@ -588,6 +605,8 @@ func getFakedValueForStruct(item any, t reflect.Type, opts *options.Options) (re
 		ft, err := structTypeProvider()
 		return reflect.ValueOf(ft), err
 	}
+	// the cc_type and cc_number fields of a struct are one card, and the next struct gets another
+	var card structCreditCard
 	originalDataVal := reflect.ValueOf(item)
 	v := reflect.New(t).Elem()
 	// collect template fields to evaluate in a second pass
@@ -651,7 +670,7 @@ func getFakedValueForStruct(item any, t reflect.Type, opts *options.Options) (re
 				return reflect.Value{}, err
 			}
 			if zero {
-				err := setDataWithTag(v.Field(i).Addr(), tags.fieldType, *opts)
+				err := setFieldWithTag(v.Field(i), tags.fieldType, &card, *opts)
 				if err != nil {
 					return reflect.Value{}, err
 				}
@@ -677,7 +696,7 @@ func getFakedValueForStruct(item any, t reflect.Type, opts *options.Options) (re
 				v.Field(i).Set(reflect.ValueOf(data))
 			}
 		default:
-			err := setDataWithTag(v.Field(i).Addr(), tags.fieldType, *opts)
+			err := setFieldWithTag(v.Field(i), tags.fieldType, &card, *opts)
 			if err != nil {
 				return reflect.Value{}, err
 			}
@@ -810,6 +829,16 @@ func hasTemplatePrefix(s string) bool {
 	return len(s) >= n && strings.EqualFold(s[:n], TemplateTag+colon)
 }
 
+// setFieldWithTag fills a field of a struct with the data of its tag. The cc_type and cc_number fields of a struct
+// are one card, which the struct keeps in card
+func setFieldWithTag(field reflect.Value, tag string, card *structCreditCard, opt options.Options) error {
+	if card.setField(field, tag) {
+		return nil
+	}
+
+	return setDataWithTag(field.Addr(), tag, opt)
+}
+
 func setDataWithTag(v reflect.Value, tag string, opt options.Options) error {
 	if v.Kind() != reflect.Pointer {
 		return errors.New(fakerErrors.ErrValueNotPtr)
@@ -902,7 +931,7 @@ func userDefinedMap(v reflect.Value, tag string, opt options.Options) error {
 		if err != nil {
 			return err
 		}
-		definedMap.SetMapIndex(reflect.ValueOf(key), reflect.ValueOf(val))
+		definedMap.SetMapIndex(reflect.ValueOf(key).Convert(v.Type().Key()), reflect.ValueOf(val).Convert(v.Type().Elem()))
 	}
 	v.Set(definedMap)
 	return nil
@@ -955,55 +984,33 @@ func getNumberWithBoundary(t reflect.Type, boundary interfaces.RandomIntegerBoun
 	}
 }
 
-func getValueWithNoTag(t reflect.Type, opt options.Options) (any, error) {
-	switch t.Kind() {
-	case reflect.Int, reflect.Int32, reflect.Int64, reflect.Int8, reflect.Int16, reflect.Uint, reflect.Uint8,
-		reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Float32, reflect.Float64:
-		boundary := interfaces.RandomIntegerBoundary{
-			Start: opt.RandomIntegerBoundary.Start,
-			End:   opt.RandomIntegerBoundary.End}
-		res, err := getNumberWithBoundary(t, boundary)
-		if err != nil {
-			return nil, err
-		}
-		return res, nil
-	case reflect.String:
-		res, err := randomString(opt.RandomStringLength, opt)
-		if err != nil {
-			return nil, err
-		}
-		return res, nil
-	default:
-		return 0, errors.New(fakerErrors.ErrUnknownType)
-	}
-}
-
 func userDefinedArray(v reflect.Value, tag string, opt options.Options) error {
-	tagFunc, tagExists := mapperTag.Load(tag)
-	if tagExists {
-		res, err := tagFunc(v)
-		if err != nil {
-			return err
-		}
-		v.Set(reflect.ValueOf(res))
-		return nil
-	}
 	sliceLen, err := extractSliceLengthFromTag(tag, opt)
 	if err != nil {
 		return err
 	}
+	if tagFunc, ok := mapperTag.Load(tagWithoutSliceLen(tag)); ok {
+		return userDefinedArrayFromProvider(v, tagFunc, sliceLen, opt)
+	}
 
-	if opt.SetSliceMapNilIfLenZero && sliceLen == 0 {
+	if v.Kind() == reflect.Slice && opt.SetSliceMapNilIfLenZero && sliceLen == 0 {
 		v.Set(reflect.Zero(v.Type()))
 		return nil
 	}
 	//remove slice_len from tag string to avoid extra logic in downstream function
 	tag = findSliceLenReg.ReplaceAllString(tag, "")
-	array := reflect.MakeSlice(v.Type(), sliceLen, sliceLen)
+	var array reflect.Value
+	if v.Kind() == reflect.Array {
+		array = reflect.New(v.Type()).Elem()
+	} else {
+		array = reflect.MakeSlice(v.Type(), sliceLen, sliceLen)
+	}
 	innerOpt := opt.Nested()
+	elemType := v.Type().Elem()
 	for i := 0; i < array.Len(); i++ {
-		k := v.Type().Elem().Kind()
-		if k == reflect.Pointer || k == reflect.Struct {
+		k := elemType.Kind()
+		// With only slice_len set, elements come from getFakedValue.
+		if tag == "" || k == reflect.Pointer || k == reflect.Struct {
 			res, err := getFakedValue(array.Index(i).Interface(), &innerOpt)
 			if err != nil {
 				return err
@@ -1011,23 +1018,64 @@ func userDefinedArray(v reflect.Value, tag string, opt options.Options) error {
 			if res.Kind() == reflect.Invalid {
 				return fmt.Errorf("got invalid reflect value")
 			}
-			array.Index(i).Set(res)
-			continue
-		}
-		if tag == "" {
-			res, err := getValueWithNoTag(v.Type().Elem(), innerOpt)
-			if err != nil {
-				return err
-			}
-			array.Index(i).Set(reflect.ValueOf(res))
+			array.Index(i).Set(res.Convert(elemType))
 			continue
 		}
 
-		res, err := getValueWithTag(v.Type().Elem(), tag, innerOpt)
+		res, err := getValueWithTag(elemType, tag, innerOpt)
 		if err != nil {
 			return err
 		}
-		array.Index(i).Set(reflect.ValueOf(res))
+		array.Index(i).Set(reflect.ValueOf(res).Convert(elemType))
+	}
+	v.Set(array)
+	return nil
+}
+
+// tagWithoutSliceLen strips the slice_len chunk from a tag such as "url,slice_len=3".
+func tagWithoutSliceLen(tag string) string {
+	if !strings.Contains(tag, SliceLength) {
+		return tag
+	}
+	return strings.Trim(findSliceLenReg.ReplaceAllString(tag, ""), " ,")
+}
+
+// userDefinedArrayFromProvider fills a slice or array field from a tag provider.
+// A provider may return the whole slice (custom providers do this) or a single
+// element (every built-in tag does); in the latter case it is called once per element.
+func userDefinedArrayFromProvider(v reflect.Value, tagFunc interfaces.TaggedFunction, sliceLen int, opt options.Options) error {
+	if res, err := tagFunc(v); err == nil && res != nil && reflect.TypeOf(res).AssignableTo(v.Type()) {
+		v.Set(reflect.ValueOf(res))
+		return nil
+	}
+
+	if v.Kind() == reflect.Slice && opt.SetSliceMapNilIfLenZero && sliceLen == 0 {
+		v.Set(reflect.Zero(v.Type()))
+		return nil
+	}
+	var array reflect.Value
+	if v.Kind() == reflect.Array {
+		array = reflect.New(v.Type()).Elem()
+	} else {
+		array = reflect.MakeSlice(v.Type(), sliceLen, sliceLen)
+	}
+	elemType := v.Type().Elem()
+	for i := 0; i < array.Len(); i++ {
+		res, err := tagFunc(array.Index(i))
+		if err != nil {
+			return err
+		}
+		rv := reflect.ValueOf(res)
+		switch {
+		case !rv.IsValid():
+			return fmt.Errorf("tag provider returned nil for element of %s", v.Type())
+		case rv.Type().AssignableTo(elemType):
+			array.Index(i).Set(rv)
+		case rv.Kind() == elemType.Kind() && rv.Type().ConvertibleTo(elemType):
+			array.Index(i).Set(rv.Convert(elemType))
+		default:
+			return fmt.Errorf("tag provider returned %s, which fits neither %s nor its element type", rv.Type(), v.Type())
+		}
 	}
 	v.Set(array)
 	return nil
@@ -1106,18 +1154,26 @@ func extractStringFromTag(tag string, opts options.Options) (any, error) {
 	strlen := opts.RandomStringLength
 	strlng := opts.StringLanguage
 	isOneOfTag := strings.Contains(tag, ONEOF)
-	if !strings.Contains(tag, Length) && !strings.Contains(tag, Language) && !isOneOfTag {
+	// Only look for len and lang options outside the oneof values, so values
+	// such as "handelen" or "language" are not read as options.
+	optionPart := tag
+	if isOneOfTag {
+		optionPart, _, _ = strings.Cut(tag, colon)
+	}
+	hasLen := strings.Contains(optionPart, Length)
+	hasLang := strings.Contains(optionPart, Language)
+	if !hasLen && !hasLang && !isOneOfTag {
 		return nil, fmt.Errorf(fakerErrors.ErrTagNotSupported, tag)
 	}
-	if strings.Contains(tag, Length) {
-		lenParts := strings.Split(findLenReg.FindString(tag), Equals)
+	if hasLen {
+		lenParts := strings.Split(findLenReg.FindString(optionPart), Equals)
 		if len(lenParts) != 2 {
 			return nil, fmt.Errorf(fakerErrors.ErrWrongFormattedTag, tag)
 		}
 		strlen, _ = strconv.Atoi(lenParts[1])
 	}
-	if strings.Contains(tag, Language) {
-		strlng, err = extractLangFromTag(tag)
+	if hasLang {
+		strlng, err = extractLangFromTag(optionPart)
 		if err != nil {
 			return nil, fmt.Errorf(fakerErrors.ErrWrongFormattedTag, tag)
 		}
