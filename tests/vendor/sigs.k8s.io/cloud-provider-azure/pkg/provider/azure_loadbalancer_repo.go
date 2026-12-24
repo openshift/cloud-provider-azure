@@ -27,7 +27,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v9"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v12"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
@@ -286,7 +286,8 @@ func (az *Cloud) MigrateToIPBasedBackendPoolAndWaitForCompletion(
 	lbName string, backendPoolNames []string, nicsCountMap map[string]int,
 ) error {
 	logger := log.FromContextOrBackground(ctx).WithName("MigrateToIPBasedBackendPoolAndWaitForCompletion")
-	if _, rerr := az.NetworkClientFactory.GetLoadBalancerClient().MigrateToIPBased(ctx, az.ResourceGroup, lbName, &armnetwork.LoadBalancersClientMigrateToIPBasedOptions{
+	lbRG := az.getLoadBalancerResourceGroup()
+	if _, rerr := az.NetworkClientFactory.GetLoadBalancerClient().MigrateToIPBased(ctx, lbRG, lbName, &armnetwork.LoadBalancersClientMigrateToIPBasedOptions{
 		Parameters: &armnetwork.MigrateLoadBalancerToIPBasedRequest{
 			Pools: to.SliceOfPtrs(backendPoolNames...),
 		},
@@ -307,7 +308,7 @@ func (az *Cloud) MigrateToIPBasedBackendPoolAndWaitForCompletion(
 				continue
 			}
 
-			bp, rerr := az.NetworkClientFactory.GetBackendAddressPoolClient().Get(ctx, az.ResourceGroup, lbName, bpName)
+			bp, rerr := az.NetworkClientFactory.GetBackendAddressPoolClient().Get(ctx, lbRG, lbName, bpName)
 			if rerr != nil {
 				logger.Error(rerr, "Failed to get backend pool", "backendPool", bpName, "lb", lbName)
 				return false, rerr

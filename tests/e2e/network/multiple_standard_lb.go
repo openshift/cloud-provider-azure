@@ -30,6 +30,9 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
+	cloudprovider "k8s.io/cloud-provider"
+	utilnet "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
@@ -179,7 +182,7 @@ var _ = Describe("Ensure LoadBalancer", Label(utils.TestSuiteLabelMultiSLB), fun
 	It("should arrange local services", func() {
 		By("Creating a local service")
 		svc := utils.CreateLoadBalancerServiceManifest(testServiceName, nil, labels, ns.Name, ports)
-		svc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyTypeLocal
+		svc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
 		_, err := cs.CoreV1().Services(ns.Name).Create(context.TODO(), svc, metav1.CreateOptions{})
 		Expect(err).NotTo(HaveOccurred())
 		ips, err := utils.WaitServiceExposureAndValidateConnectivity(cs, tc.IPFamily, ns.Name, testServiceName, []*string{})
@@ -232,7 +235,186 @@ var _ = Describe("Ensure LoadBalancer", Label(utils.TestSuiteLabelMultiSLB), fun
 			return true, nil
 		})
 		Expect(err).NotTo(HaveOccurred())
+
+		for _, policy := range []v1.ServiceExternalTrafficPolicy{
+			v1.ServiceExternalTrafficPolicyCluster,
+			v1.ServiceExternalTrafficPolicyLocal,
+		} {
+			By(fmt.Sprintf("Changing ExternalTrafficPolicy of the service to %s", policy))
+			err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				svc, err = cs.CoreV1().Services(ns.Name).Get(context.Background(), testServiceName, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				svc.Spec.ExternalTrafficPolicy = policy
+				_, err = cs.CoreV1().Services(ns.Name).Update(context.Background(), svc, metav1.UpdateOptions{})
+				return err
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			if policy == v1.ServiceExternalTrafficPolicyCluster {
+				By("Checking local service backend pools are removed and the service's load-balancing rules reference shared backend pools")
+			} else {
+				By("Checking local service backend pools are recreated with node IPs and the service's load-balancing rules reference them")
+			}
+			Eventually(func(g Gomega) {
+				expectedNodeIPs := map[v1.IPFamily][]string{}
+				if policy == v1.ServiceExternalTrafficPolicyLocal {
+					currentNodeNames, err := getDeploymentPodsNodeNames(cs, ns.Name, testDeploymentName)
+					g.Expect(err).NotTo(HaveOccurred())
+					for nodeName := range currentNodeNames {
+						node, err := cs.CoreV1().Nodes().Get(context.Background(), nodeName, metav1.GetOptions{})
+						g.Expect(err).NotTo(HaveOccurred())
+						for _, address := range node.Status.Addresses {
+							if address.Type != v1.NodeInternalIP {
+								continue
+							}
+							family := v1.IPv4Protocol
+							if utilnet.IsIPv6String(address.Address) {
+								family = v1.IPv6Protocol
+							}
+							expectedNodeIPs[family] = append(expectedNodeIPs[family], address.Address)
+						}
+					}
+				}
+				for _, svcIP := range ips {
+					lb := getAzureLoadBalancerFromPIP(tc, svcIP, tc.GetResourceGroup(), tc.GetResourceGroup())
+					poolIDs := sets.New[string]()
+					for _, pool := range lb.Properties.BackendAddressPools {
+						poolName := ptr.Deref(pool.Name, "")
+						localIPv4 := strings.EqualFold(poolName, expectedBPName)
+						localIPv6 := strings.EqualFold(poolName, expectedBPName+"-"+consts.IPVersionIPv6String)
+						if policy == v1.ServiceExternalTrafficPolicyCluster {
+							g.Expect(localIPv4 || localIPv6).To(BeFalse())
+						} else if localIPv4 || localIPv6 {
+							family := v1.IPv4Protocol
+							if localIPv6 {
+								family = v1.IPv6Protocol
+							}
+							var actualIPs []string
+							for _, address := range pool.Properties.LoadBalancerBackendAddresses {
+								actualIPs = append(actualIPs, ptr.Deref(address.Properties.IPAddress, ""))
+							}
+							g.Expect(actualIPs).To(ConsistOf(expectedNodeIPs[family]))
+						}
+						poolIDs.Insert(strings.ToLower(ptr.Deref(pool.ID, "")))
+					}
+
+					ruleCount := 0
+					for _, rule := range lb.Properties.LoadBalancingRules {
+						ruleName := ptr.Deref(rule.Name, "")
+						if !strings.HasPrefix(ruleName, cloudprovider.DefaultLoadBalancerName(svc)+"-") {
+							continue
+						}
+						suffix := ""
+						if strings.HasSuffix(strings.ToLower(ruleName), "-"+consts.IPVersionIPv6StringLower) {
+							suffix = "-" + consts.IPVersionIPv6String
+						}
+						sharedPoolID := strings.ToLower(fmt.Sprintf("%s/backendAddressPools/%s%s", ptr.Deref(lb.ID, ""), clusterName, suffix))
+						g.Expect(poolIDs.Has(sharedPoolID)).To(BeTrue())
+						expectedPoolID := sharedPoolID
+						if policy == v1.ServiceExternalTrafficPolicyLocal {
+							expectedPoolID = strings.ToLower(fmt.Sprintf("%s/backendAddressPools/%s%s", ptr.Deref(lb.ID, ""), expectedBPName, suffix))
+						}
+						g.Expect(rule.Properties.BackendAddressPool).NotTo(BeNil())
+						g.Expect(strings.ToLower(ptr.Deref(rule.Properties.BackendAddressPool.ID, ""))).To(Equal(expectedPoolID))
+						g.Expect(poolIDs.Has(expectedPoolID)).To(BeTrue())
+						ruleCount++
+					}
+					g.Expect(ruleCount).To(BeNumerically(">", 0))
+				}
+			}, 5*time.Minute, 5*time.Second).Should(Succeed())
+
+			By(fmt.Sprintf("Checking service connectivity after changing ExternalTrafficPolicy to %s", policy))
+			_, err = utils.WaitServiceExposureAndValidateConnectivity(cs, tc.IPFamily, ns.Name, testServiceName, []*string{})
+			Expect(err).NotTo(HaveOccurred())
+		}
 	})
+
+	DescribeTable("should migrate services and remove their frontends from the previous load balancer",
+		func(isInternal bool, policy v1.ServiceExternalTrafficPolicy) {
+			const (
+				migratingServiceName = "migrating"
+				unrelatedServiceName = "unrelated"
+			)
+
+			annotations := map[string]string{
+				consts.ServiceAnnotationLoadBalancerConfigurations: "lb-1",
+			}
+			lbSuffix := ""
+			if isInternal {
+				annotations[consts.ServiceAnnotationLoadBalancerInternal] = consts.TrueAnnotationValue
+				lbSuffix = consts.InternalLoadBalancerNameSuffix
+			}
+
+			clusterName := os.Getenv("CLUSTER_NAME")
+			Expect(clusterName).NotTo(BeEmpty())
+			serviceIPs := make(map[string][]*string)
+			frontendIDs := make(map[string][]string)
+
+			for _, name := range []string{migratingServiceName, unrelatedServiceName} {
+				By(fmt.Sprintf("Creating Service %q on load balancer %q", name, "lb-1"+lbSuffix))
+				svc := utils.CreateLoadBalancerServiceManifest(name, annotations, labels, ns.Name, ports)
+				svc.Spec.ExternalTrafficPolicy = policy
+				svc, err := cs.CoreV1().Services(ns.Name).Create(context.Background(), svc, metav1.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				defer func(name string) {
+					Expect(utils.DeleteService(cs, ns.Name, name)).To(Succeed())
+				}(name)
+
+				ips, err := utils.WaitServiceExposureAndValidateConnectivity(cs, tc.IPFamily, ns.Name, name, nil)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(ips).To(HaveLen(len(svc.Spec.IPFamilies)))
+				serviceIPs[name] = ips
+				for _, ip := range ips {
+					fipID, lbName := getFIPIDAndLBName(tc, *ip, isInternal)
+					Expect(lbName).To(Equal("lb-1" + lbSuffix))
+					frontendIDs[name] = append(frontendIDs[name], fipID)
+				}
+			}
+
+			for _, targetLB := range []string{clusterName, "lb-1"} {
+				By(fmt.Sprintf("Moving Service %q to load balancer %q", migratingServiceName, targetLB+lbSuffix))
+				svc, err := cs.CoreV1().Services(ns.Name).Get(context.Background(), migratingServiceName, metav1.GetOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				svc.Annotations[consts.ServiceAnnotationLoadBalancerConfigurations] = targetLB
+				beforeUpdate := time.Now()
+				svc, err = cs.CoreV1().Services(ns.Name).Update(context.Background(), svc, metav1.UpdateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				err = utils.WaitForServiceNormalEventAfter(cs, ns.Name, svc.Name, "EnsuredLoadBalancer", "", beforeUpdate)
+				Expect(err).NotTo(HaveOccurred())
+
+				By("Checking that the service frontends were removed from the previous load balancer")
+				for _, fipID := range frontendIDs[svc.Name] {
+					Expect(utils.VerifyFIPRemoved(tc, fipID)).To(Succeed())
+				}
+				frontendIDs[svc.Name] = nil
+				ips, err := utils.WaitServiceExposureAndValidateConnectivity(cs, tc.IPFamily, ns.Name, svc.Name, serviceIPs[svc.Name])
+				Expect(err).NotTo(HaveOccurred())
+				Expect(ips).To(HaveLen(len(svc.Spec.IPFamilies)))
+				for _, ip := range ips {
+					fipID, lbName := getFIPIDAndLBName(tc, *ip, isInternal)
+					Expect(lbName).To(Equal(targetLB + lbSuffix))
+					Expect(utils.VerifyFIPHasRulesForPorts(tc, fipID, sets.New[int32](serverPort), "TCP")).To(Succeed())
+					frontendIDs[svc.Name] = append(frontendIDs[svc.Name], fipID)
+				}
+
+				By("Checking that the unrelated service kept its frontends and remains reachable")
+				for i, ip := range serviceIPs[unrelatedServiceName] {
+					fipID, lbName := getFIPIDAndLBName(tc, *ip, isInternal)
+					Expect(lbName).To(Equal("lb-1" + lbSuffix))
+					Expect(strings.EqualFold(fipID, frontendIDs[unrelatedServiceName][i])).To(BeTrue())
+					Expect(utils.VerifyFIPHasRulesForPorts(tc, fipID, sets.New[int32](serverPort), "TCP")).To(Succeed())
+				}
+				_, err = utils.WaitServiceExposureAndValidateConnectivity(cs, tc.IPFamily, ns.Name, unrelatedServiceName, serviceIPs[unrelatedServiceName])
+				Expect(err).NotTo(HaveOccurred())
+			}
+		},
+		Entry("external with local traffic policy", false, v1.ServiceExternalTrafficPolicyLocal),
+		Entry("internal with local traffic policy", true, v1.ServiceExternalTrafficPolicyLocal),
+		Entry("external with cluster traffic policy", false, v1.ServiceExternalTrafficPolicyCluster),
+		Entry("internal with cluster traffic policy", true, v1.ServiceExternalTrafficPolicyCluster),
+	)
 
 	DescribeTable("should place all services sharing an IP on the same load balancer",
 		func(mode string) {

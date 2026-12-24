@@ -25,7 +25,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v9"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v12"
 
 	"github.com/stretchr/testify/assert"
 
@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/virtualmachinescalesetvmclient/mock_virtualmachinescalesetvmclient"
 	azcache "sigs.k8s.io/cloud-provider-azure/pkg/cache"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
+	utilsets "sigs.k8s.io/cloud-provider-azure/pkg/util/sets"
 )
 
 func TestVMSSVMCache(t *testing.T) {
@@ -361,6 +362,10 @@ func TestGetVMManagementTypeByIPConfigurationID(t *testing.T) {
 	testVM2NIC := buildTestNICWithVMName("testvm2")
 	testVM3NIC := buildTestNICWithVMName("testvm3")
 	testVM3NIC.Properties.VirtualMachine = nil
+	nicGetFailure := &azcore.ResponseError{ErrorCode: "failed to get nic"}
+	vmListFailure := &azcore.ResponseError{ErrorCode: "failed to list VMs"}
+	forbidden := &azcore.ResponseError{StatusCode: http.StatusForbidden}
+	vmListNotFound := &azcore.ResponseError{StatusCode: http.StatusNotFound}
 
 	testCases := []struct {
 		description                 string
@@ -376,7 +381,6 @@ func TestGetVMManagementTypeByIPConfigurationID(t *testing.T) {
 		{
 			description:              "getVMManagementTypeByIPConfigurationID should return ManagedByVmssFlex for vmss flex node",
 			ipConfigurationID:        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/testvm1-nic/ipConfigurations/pipConfig",
-			expectedNIC:              "testvm1",
 			expectedVMManagementType: ManagedByVmssFlex,
 		},
 		{
@@ -395,15 +399,31 @@ func TestGetVMManagementTypeByIPConfigurationID(t *testing.T) {
 			ipConfigurationID:        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/testvm3-interface/ipConfigurations/pipConfig",
 			expectedNIC:              "testvm3",
 			expectedVMManagementType: ManagedByUnknownVMSet,
-			expectedErr:              fmt.Errorf("failed to get vm name by ip config ID /subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/testvm3-interface/ipConfigurations/pipConfig: %w", errors.New("failed to get vm ID of nic testvm3")),
+			expectedErr:              errNICNotAttachedToVM,
 		},
 		{
 			description:              "getVMManagementTypeByIPConfigurationID should return an error if failed to get nic",
-			ipConfigurationID:        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/testvm1-nic/ipConfigurations/pipConfig",
-			expectedNIC:              "testvm1",
-			nicGetErr:                &azcore.ResponseError{ErrorCode: "failed to get nic"},
+			ipConfigurationID:        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/testvm3-interface/ipConfigurations/pipConfig",
+			expectedNIC:              "testvm3",
+			nicGetErr:                nicGetFailure,
 			expectedVMManagementType: ManagedByUnknownVMSet,
-			expectedErr:              fmt.Errorf("failed to get nic"),
+			expectedErr:              nicGetFailure,
+		},
+		{
+			description:              "getVMManagementTypeByIPConfigurationID should return errNICNotFound for a NIC GET 404",
+			ipConfigurationID:        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/testvm3-interface/ipConfigurations/pipConfig",
+			expectedNIC:              "testvm3",
+			nicGetErr:                fmt.Errorf("NIC GET: %w", &azcore.ResponseError{StatusCode: http.StatusNotFound}),
+			expectedVMManagementType: ManagedByUnknownVMSet,
+			expectedErr:              errNICNotFound,
+		},
+		{
+			description:              "getVMManagementTypeByIPConfigurationID should propagate a 403 from the NIC GET",
+			ipConfigurationID:        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/testvm3-interface/ipConfigurations/pipConfig",
+			expectedNIC:              "testvm3",
+			nicGetErr:                forbidden,
+			expectedVMManagementType: ManagedByUnknownVMSet,
+			expectedErr:              forbidden,
 		},
 		{
 			description:              "getVMManagementTypeByIPConfigurationID should return ManagedByVmssUniform for vmss uniform node",
@@ -433,9 +453,16 @@ func TestGetVMManagementTypeByIPConfigurationID(t *testing.T) {
 		{
 			description:              "getVMManagementTypeByIPConfigurationID should return ManagedByUnknownVMSet if error happens",
 			ipConfigurationID:        "fakeID",
-			vmListErr:                &azcore.ResponseError{ErrorCode: "failed to list VMs"},
+			vmListErr:                vmListFailure,
 			expectedVMManagementType: ManagedByUnknownVMSet,
-			expectedErr:              fmt.Errorf("failed to list VMs"),
+			expectedErr:              vmListFailure,
+		},
+		{
+			description:              "getVMManagementTypeByIPConfigurationID should propagate a 404 from the VM list without classifying it as a missing NIC",
+			ipConfigurationID:        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/testvm1-nic/ipConfigurations/pipConfig",
+			vmListErr:                vmListNotFound,
+			expectedVMManagementType: ManagedByUnknownVMSet,
+			expectedErr:              vmListNotFound,
 		},
 	}
 
@@ -472,9 +499,325 @@ func TestGetVMManagementTypeByIPConfigurationID(t *testing.T) {
 
 			vmManagementType, err := ss.getVMManagementTypeByIPConfigurationID(context.TODO(), tc.ipConfigurationID, azcache.CacheReadTypeDefault)
 			assert.Equal(t, tc.expectedVMManagementType, vmManagementType, tc.description)
-			if tc.expectedErr != nil {
-				assert.Contains(t, err.Error(), tc.expectedErr.Error(), tc.description)
+			assert.ErrorIs(t, err, tc.expectedErr)
+			if errors.Is(tc.expectedErr, errNICNotAttachedToVM) {
+				expectedMsg := fmt.Sprintf("failed to get vm name by ip config ID %s: failed to get vm ID of nic %s", tc.ipConfigurationID, tc.expectedNIC)
+				assert.ErrorContains(t, err, expectedMsg)
+			}
+			if errors.Is(tc.expectedErr, errNICNotFound) {
+				assert.ErrorIs(t, err, tc.nicGetErr)
+				assert.NotErrorIs(t, err, cloudprovider.InstanceNotFound)
+			}
+			if errors.Is(tc.expectedErr, vmListNotFound) {
+				assert.NotErrorIs(t, err, errNICNotFound)
+				assert.NotErrorIs(t, err, cloudprovider.InstanceNotFound)
 			}
 		})
 	}
+}
+
+func TestGetVMNameByIPConfigurationName(t *testing.T) {
+	const nicName = "test-nic"
+	serverError := &azcore.ResponseError{StatusCode: http.StatusInternalServerError}
+	for _, tc := range []struct {
+		name            string
+		nicProperties   *armnetwork.InterfacePropertiesFormat
+		nicGetErr       error
+		wantVMName      string
+		wantErr         error
+		wantErrText     string
+		errMustNotMatch error
+	}{
+		{
+			name:          "GetVMNameByIPConfigurationName should return the VM name from an attached NIC's VM resource ID",
+			nicProperties: buildTestNICWithVMName("test-vm").Properties,
+			wantVMName:    "test-vm",
+		},
+		{
+			name:            "GetVMNameByIPConfigurationName should report a missing NIC when the NIC GET returns HTTP 404",
+			nicGetErr:       &azcore.ResponseError{StatusCode: http.StatusNotFound},
+			wantErr:         errNICNotFound,
+			errMustNotMatch: cloudprovider.InstanceNotFound,
+		},
+		{
+			name:      "GetVMNameByIPConfigurationName should propagate HTTP 500 from the NIC GET",
+			nicGetErr: serverError,
+			wantErr:   serverError,
+		},
+		{
+			name:            "GetVMNameByIPConfigurationName should reject nil NIC properties without treating the NIC as detached",
+			wantErrText:     "failed to get vm ID of nic test-nic: NIC properties are missing",
+			errMustNotMatch: errNICNotAttachedToVM,
+		},
+		{
+			name:          "GetVMNameByIPConfigurationName should report a detached NIC when it has no VM reference",
+			nicProperties: &armnetwork.InterfacePropertiesFormat{},
+			wantErr:       errNICNotAttachedToVM,
+			wantErrText:   "failed to get vm ID of nic test-nic: NIC is not attached to a VM",
+		},
+		{
+			name:          "GetVMNameByIPConfigurationName should report a detached NIC when its VM reference has no ID",
+			nicProperties: &armnetwork.InterfacePropertiesFormat{VirtualMachine: &armnetwork.SubResource{}},
+			wantErr:       errNICNotAttachedToVM,
+		},
+		{
+			name:          "GetVMNameByIPConfigurationName should reject an empty VM resource ID string in the NIC",
+			nicProperties: &armnetwork.InterfacePropertiesFormat{VirtualMachine: &armnetwork.SubResource{ID: ptr.To("")}},
+			wantErrText:   "invalid virtual machine ID",
+		},
+		{
+			name:          "GetVMNameByIPConfigurationName should reject a malformed VM resource ID in the NIC",
+			nicProperties: &armnetwork.InterfacePropertiesFormat{VirtualMachine: &armnetwork.SubResource{ID: ptr.To("invalid")}},
+			wantErrText:   "invalid virtual machine ID invalid",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			az := GetTestCloud(gomock.NewController(t))
+			mockNICClient := az.ComputeClientFactory.GetInterfaceClient().(*mock_interfaceclient.MockInterface)
+			var nic *armnetwork.Interface
+			if tc.nicGetErr == nil {
+				nic = &armnetwork.Interface{Name: ptr.To(nicName), Properties: tc.nicProperties}
+			}
+			mockNICClient.EXPECT().Get(gomock.Any(), "rg", nicName, nil).Return(nic, tc.nicGetErr)
+
+			vmName, err := az.GetVMNameByIPConfigurationName(t.Context(), "rg", nicName)
+			assert.Equal(t, tc.wantVMName, vmName)
+			if tc.wantErr == nil && tc.wantErrText == "" {
+				assert.NoError(t, err)
+			}
+			if tc.wantErr != nil {
+				assert.ErrorIs(t, err, tc.wantErr)
+			}
+			if tc.wantErrText != "" {
+				assert.ErrorContains(t, err, tc.wantErrText)
+			}
+			if tc.errMustNotMatch != nil {
+				assert.NotErrorIs(t, err, tc.errMustNotMatch)
+			}
+		})
+	}
+}
+
+func TestGetVMManagementTypeByIPConfigurationIDNICIndex(t *testing.T) {
+	t.Run("NAP standalone VM hits cache across repeated lookups with mixed-case ID and zero NIC GETs", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ss, err := NewTestScaleSet(ctrl)
+		assert.NoError(t, err)
+
+		napNICID := "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/aks-aksmanagedap-d4s1-69vwl-35668088-vmnic-c7ee1387"
+		napVM := &armcompute.VirtualMachine{
+			Name: ptr.To("aks-aksmanagedap-d4s1-69vwl-35668088-vm"),
+			ID:   ptr.To("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/aks-aksmanagedap-d4s1-69vwl-35668088-vm"),
+			Properties: &armcompute.VirtualMachineProperties{
+				OSProfile: &armcompute.OSProfile{
+					ComputerName: ptr.To("aks-aksmanagedap-d4s1-69vwl-35668088-vm"),
+				},
+				NetworkProfile: &armcompute.NetworkProfile{
+					NetworkInterfaces: []*armcompute.NetworkInterfaceReference{
+						{ID: ptr.To(napNICID)},
+					},
+				},
+			},
+		}
+
+		mockVMClient := ss.ComputeClientFactory.GetVirtualMachineClient().(*mock_virtualmachineclient.MockInterface)
+		mockVMClient.EXPECT().List(gomock.Any(), gomock.Any()).Return([]*armcompute.VirtualMachine{napVM}, nil).Times(1)
+
+		mixedCaseIPConfigID := "/SUBSCRIPTIONS/Sub/RESOURCEGROUPS/RG/providers/Microsoft.Network/networkInterfaces/AKS-AKSMANAGEDAP-D4S1-69VWL-35668088-VMNIC-C7EE1387/ipConfigurations/ipconfig1"
+		for i := 0; i < 3; i++ {
+			vmType, err := ss.getVMManagementTypeByIPConfigurationID(context.TODO(), mixedCaseIPConfigID, azcache.CacheReadTypeUnsafe)
+			assert.NoError(t, err)
+			assert.Equal(t, ManagedByAvSet, vmType)
+		}
+	})
+
+	t.Run("VMSS Flex VM with non-nic suffix and differing names hits cache with zero NIC GETs", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ss, err := NewTestScaleSet(ctrl)
+		assert.NoError(t, err)
+
+		flexNICID := "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/flex-vmnic-abc123"
+		flexVM := &armcompute.VirtualMachine{
+			Name: ptr.To("flex-arm-vm-1"),
+			ID:   ptr.To("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/flex-arm-vm-1"),
+			Properties: &armcompute.VirtualMachineProperties{
+				OSProfile: &armcompute.OSProfile{
+					ComputerName: ptr.To("flex-guest-1"),
+				},
+				VirtualMachineScaleSet: &armcompute.SubResource{
+					ID: ptr.To("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachineScaleSets/vmssflex"),
+				},
+				NetworkProfile: &armcompute.NetworkProfile{
+					NetworkInterfaces: []*armcompute.NetworkInterfaceReference{
+						{ID: ptr.To(flexNICID)},
+					},
+				},
+			},
+		}
+
+		mockVMClient := ss.ComputeClientFactory.GetVirtualMachineClient().(*mock_virtualmachineclient.MockInterface)
+		mockVMClient.EXPECT().List(gomock.Any(), gomock.Any()).Return([]*armcompute.VirtualMachine{flexVM}, nil).Times(1)
+
+		ipConfigID := flexNICID + "/ipConfigurations/ipconfig1"
+		for i := 0; i < 3; i++ {
+			vmType, err := ss.getVMManagementTypeByIPConfigurationID(context.TODO(), ipConfigID, azcache.CacheReadTypeUnsafe)
+			assert.NoError(t, err)
+			assert.Equal(t, ManagedByVmssFlex, vmType)
+		}
+	})
+
+	t.Run("standalone VM with ARM name differing from ComputerName hits AvSet via NIC ID", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ss, err := NewTestScaleSet(ctrl)
+		assert.NoError(t, err)
+
+		nicID := "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/custom-vmnic-1"
+		vm := &armcompute.VirtualMachine{
+			Name: ptr.To("arm-vm-name"),
+			ID:   ptr.To("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/arm-vm-name"),
+			Properties: &armcompute.VirtualMachineProperties{
+				OSProfile: &armcompute.OSProfile{
+					ComputerName: ptr.To("guest-hostname"),
+				},
+				NetworkProfile: &armcompute.NetworkProfile{
+					NetworkInterfaces: []*armcompute.NetworkInterfaceReference{
+						{ID: ptr.To(nicID)},
+					},
+				},
+			},
+		}
+
+		mockVMClient := ss.ComputeClientFactory.GetVirtualMachineClient().(*mock_virtualmachineclient.MockInterface)
+		mockVMClient.EXPECT().List(gomock.Any(), gomock.Any()).Return([]*armcompute.VirtualMachine{vm}, nil).Times(1)
+
+		vmType, err := ss.getVMManagementTypeByIPConfigurationID(context.TODO(), nicID+"/ipConfigurations/ipconfig1", azcache.CacheReadTypeDefault)
+		assert.NoError(t, err)
+		assert.Equal(t, ManagedByAvSet, vmType)
+	})
+
+	t.Run("newly joined standalone VM refreshes once and then hits cache", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ss, err := NewTestScaleSet(ctrl)
+		assert.NoError(t, err)
+
+		newNICID := "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/new-node-vmnic-999"
+		newVM := &armcompute.VirtualMachine{
+			Name: ptr.To("new-node-vm"),
+			ID:   ptr.To("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/new-node-vm"),
+			Properties: &armcompute.VirtualMachineProperties{
+				OSProfile: &armcompute.OSProfile{
+					ComputerName: ptr.To("new-node-vm"),
+				},
+				NetworkProfile: &armcompute.NetworkProfile{
+					NetworkInterfaces: []*armcompute.NetworkInterfaceReference{
+						{ID: ptr.To(newNICID)},
+					},
+				},
+			},
+		}
+
+		mockVMClient := ss.ComputeClientFactory.GetVirtualMachineClient().(*mock_virtualmachineclient.MockInterface)
+		gomock.InOrder(
+			mockVMClient.EXPECT().List(gomock.Any(), gomock.Any()).Return([]*armcompute.VirtualMachine{}, nil).Times(1),
+			mockVMClient.EXPECT().List(gomock.Any(), gomock.Any()).Return([]*armcompute.VirtualMachine{newVM}, nil).Times(1),
+		)
+
+		ipConfigID := newNICID + "/ipConfigurations/ipconfig1"
+		for i := 0; i < 3; i++ {
+			vmType, err := ss.getVMManagementTypeByIPConfigurationID(context.TODO(), ipConfigID, azcache.CacheReadTypeUnsafe)
+			assert.NoError(t, err)
+			assert.Equal(t, ManagedByAvSet, vmType)
+		}
+	})
+
+	t.Run("DisableAPICallCache does not list twice on miss", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		c := GetTestCloud(ctrl)
+		c.DisableAPICallCache = true
+		vmSet, err := newScaleSet(c)
+		assert.NoError(t, err)
+		ss := vmSet.(*ScaleSet)
+
+		mockVMClient := ss.ComputeClientFactory.GetVirtualMachineClient().(*mock_virtualmachineclient.MockInterface)
+		mockVMClient.EXPECT().List(gomock.Any(), gomock.Any()).Return([]*armcompute.VirtualMachine{}, nil).Times(1)
+
+		mockNICClient := ss.ComputeClientFactory.GetInterfaceClient().(*mock_interfaceclient.MockInterface)
+		mockNICClient.EXPECT().Get(gomock.Any(), "rg", "unknown-vmnic-1", nil).Return(buildTestNICWithVMName("unknown-vm"), nil).Times(1)
+
+		ipConfigID := "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/unknown-vmnic-1/ipConfigurations/ipconfig1"
+		vmType, err := ss.getVMManagementTypeByIPConfigurationID(context.TODO(), ipConfigID, azcache.CacheReadTypeDefault)
+		assert.NoError(t, err)
+		assert.Equal(t, ManagedByVmssFlex, vmType)
+	})
+
+	t.Run("cache getter handles nil fields, missing OSProfile, and multiple NICs", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ss, err := NewTestScaleSet(ctrl)
+		assert.NoError(t, err)
+
+		nic1 := "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/multi-vmnic-1"
+		nic2 := "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/multi-vmnic-2"
+		vms := []*armcompute.VirtualMachine{
+			nil,
+			{Name: ptr.To("nil-props")},
+			{
+				Name:       ptr.To("nil-network-profile"),
+				Properties: &armcompute.VirtualMachineProperties{},
+			},
+			{
+				Name: ptr.To("multi-nic-no-osprofile"),
+				Properties: &armcompute.VirtualMachineProperties{
+					NetworkProfile: &armcompute.NetworkProfile{
+						NetworkInterfaces: []*armcompute.NetworkInterfaceReference{
+							nil,
+							{},
+							{ID: ptr.To("")},
+							{ID: ptr.To(nic1)},
+							{ID: ptr.To(nic2)},
+						},
+					},
+				},
+			},
+		}
+
+		mockVMClient := ss.ComputeClientFactory.GetVirtualMachineClient().(*mock_virtualmachineclient.MockInterface)
+		mockVMClient.EXPECT().List(gomock.Any(), gomock.Any()).Return(vms, nil).Times(1)
+
+		vmType, err := ss.getVMManagementTypeByIPConfigurationID(context.TODO(), nic1+"/ipConfigurations/ipconfig1", azcache.CacheReadTypeDefault)
+		assert.NoError(t, err)
+		assert.Equal(t, ManagedByAvSet, vmType)
+
+		vmType, err = ss.getVMManagementTypeByIPConfigurationID(context.TODO(), nic2+"/ipConfigurations/ipconfig2", azcache.CacheReadTypeDefault)
+		assert.NoError(t, err)
+		assert.Equal(t, ManagedByAvSet, vmType)
+	})
+
+	t.Run("hand-seeded NonVmssUniformNodesEntry with nil NIC sets does not panic", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ss, err := NewTestScaleSet(ctrl)
+		assert.NoError(t, err)
+
+		ss.nonVmssUniformNodesCache.Set(consts.NonVmssUniformNodesKey, NonVmssUniformNodesEntry{
+			AvSetVMNodeNames: utilsets.NewString("legacy-vm"),
+		})
+
+		ipConfigID := "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/legacy-vm-nic/ipConfigurations/ipconfig1"
+		vmType, err := ss.getVMManagementTypeByIPConfigurationID(context.TODO(), ipConfigID, azcache.CacheReadTypeDefault)
+		assert.NoError(t, err)
+		assert.Equal(t, ManagedByAvSet, vmType)
+	})
 }

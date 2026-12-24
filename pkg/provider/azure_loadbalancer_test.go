@@ -31,7 +31,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v9"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v12"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 	"golang.org/x/text/cases"
@@ -49,6 +49,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/cloud-provider-azure/internal/testutil/fixture"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/backendaddresspoolclient/mock_backendaddresspoolclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/loadbalancerclient/mock_loadbalancerclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipaddressclient/mock_publicipaddressclient"
@@ -79,12 +80,15 @@ const (
 	expectedPIPID = "/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pip1"
 	rgprefix      = "/subscriptions/subscription/resourceGroups/rg"
 	ipv6Suffix    = "-IPv6"
-	svcPrefix     = "aservice1-"
 )
 
 func TestExistsPip(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
+
+	fx := fixture.NewFixture()
+	azureFx := fx.Azure()
+	k8sFx := fx.Kubernetes()
 
 	testcases := []struct {
 		desc               string
@@ -94,15 +98,10 @@ func TestExistsPip(t *testing.T) {
 	}{
 		{
 			"IPv4 exists",
-			getTestService("service", v1.ProtocolTCP, nil, false, 80),
+			k8sFx.Service().WithUID("service").WithIPFamilies(v1.IPv4Protocol).Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				pips := []*armnetwork.PublicIPAddress{
-					{
-						Name: ptr.To("testCluster-aservice"),
-						Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-							IPAddress: ptr.To("1.2.3.4"),
-						},
-					},
+					ptr.To(azureFx.PublicIPAddress("testCluster-aservice").WithAddress("1.2.3.4").Build()),
 				}
 				client.EXPECT().List(gomock.Any(), "rg").Return(pips, nil)
 			},
@@ -110,7 +109,7 @@ func TestExistsPip(t *testing.T) {
 		},
 		{
 			"IPv4 not exists",
-			getTestService("service", v1.ProtocolTCP, nil, false, 80),
+			k8sFx.Service().WithUID("service").WithIPFamilies(v1.IPv4Protocol).Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				client.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.PublicIPAddress{}, nil).MaxTimes(2)
 			},
@@ -118,23 +117,19 @@ func TestExistsPip(t *testing.T) {
 		},
 		{
 			"IPv4 non-public LoadBalancer IP does not trigger Public IP list",
-			getTestService("service", v1.ProtocolTCP, map[string]string{
-				consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "10.0.0.5",
-			}, false, 80),
+			k8sFx.Service().
+				WithIPFamilies(v1.IPv4Protocol).
+				WithLoadBalancerIP(v1.IPv4Protocol, "10.0.0.5").
+				Build(),
 			func(_ *mock_publicipaddressclient.MockInterface) {},
 			false,
 		},
 		{
 			"IPv6 exists",
-			getTestService("service", v1.ProtocolTCP, nil, true, 80),
+			k8sFx.Service().WithUID("service").WithIPFamilies(v1.IPv6Protocol).Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				pips := []*armnetwork.PublicIPAddress{
-					{
-						Name: ptr.To("testCluster-aservice"),
-						Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-							IPAddress: ptr.To("fe::1"),
-						},
-					},
+					ptr.To(azureFx.PublicIPAddress("testCluster-aservice").WithAddress("fe::1").Build()),
 				}
 				client.EXPECT().List(gomock.Any(), "rg").Return(pips, nil)
 			},
@@ -142,15 +137,10 @@ func TestExistsPip(t *testing.T) {
 		},
 		{
 			"IPv6 not exists - should not have suffix",
-			getTestService("service", v1.ProtocolTCP, nil, true, 80),
+			k8sFx.Service().WithUID("service").WithIPFamilies(v1.IPv6Protocol).Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				pips := []*armnetwork.PublicIPAddress{
-					{
-						Name: ptr.To("testCluster-aservice-IPv6"),
-						Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-							IPAddress: ptr.To("fe::1"),
-						},
-					},
+					ptr.To(azureFx.PublicIPAddress("testCluster-aservice-IPv6").WithAddress("fe::1").Build()),
 				}
 				client.EXPECT().List(gomock.Any(), "rg").Return(pips, nil).MaxTimes(2)
 			},
@@ -158,21 +148,13 @@ func TestExistsPip(t *testing.T) {
 		},
 		{
 			"DualStack exists",
-			getTestServiceDualStack("service", v1.ProtocolTCP, nil, 80),
+			k8sFx.Service().WithUID("service").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				pips := []*armnetwork.PublicIPAddress{
-					{
-						Name: ptr.To("testCluster-aservice"),
-						Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-							IPAddress: ptr.To("1.2.3.4"),
-						},
-					},
-					{
-						Name: ptr.To("testCluster-aservice-IPv6"),
-						Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-							IPAddress: ptr.To("fe::1"),
-						},
-					},
+					ptr.To(azureFx.PublicIPAddress("testCluster-aservice").WithAddress("1.2.3.4").Build()),
+					ptr.To(azureFx.PublicIPAddress("testCluster-aservice-IPv6").WithAddress("fe::1").Build()),
 				}
 				client.EXPECT().List(gomock.Any(), "rg").Return(pips, nil)
 			},
@@ -180,15 +162,12 @@ func TestExistsPip(t *testing.T) {
 		},
 		{
 			"DualStack, IPv4 not exists",
-			getTestServiceDualStack("service", v1.ProtocolTCP, nil, 80),
+			k8sFx.Service().WithUID("service").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				pips := []*armnetwork.PublicIPAddress{
-					{
-						Name: ptr.To("testCluster-aservice-IPv6"),
-						Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-							IPAddress: ptr.To("fe::1"),
-						},
-					},
+					ptr.To(azureFx.PublicIPAddress("testCluster-aservice-IPv6").WithAddress("fe::1").Build()),
 				}
 				client.EXPECT().List(gomock.Any(), "rg").Return(pips, nil).MaxTimes(2)
 			},
@@ -209,36 +188,18 @@ func TestExistsPip(t *testing.T) {
 
 // TODO: Dualstack
 func TestGetLoadBalancer(t *testing.T) {
-	lb1 := &armnetwork.LoadBalancer{
-		Name:       ptr.To("testCluster"),
-		Properties: &armnetwork.LoadBalancerPropertiesFormat{},
-	}
-	lb2 := &armnetwork.LoadBalancer{
-		Name: ptr.To("testCluster"),
-		Properties: &armnetwork.LoadBalancerPropertiesFormat{
-			FrontendIPConfigurations: []*armnetwork.FrontendIPConfiguration{
-				{
-					Name: ptr.To("aservice"),
-					Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-						PublicIPAddress: &armnetwork.PublicIPAddress{ID: ptr.To("testCluster-aservice")},
-					},
-				},
-			},
-		},
-	}
-	lb3 := &armnetwork.LoadBalancer{
-		Name: ptr.To("testCluster-internal"),
-		Properties: &armnetwork.LoadBalancerPropertiesFormat{
-			FrontendIPConfigurations: []*armnetwork.FrontendIPConfiguration{
-				{
-					Name: ptr.To("aservice"),
-					Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-						PrivateIPAddress: ptr.To("10.0.0.6"),
-					},
-				},
-			},
-		},
-	}
+	fx := fixture.NewFixture()
+	azureFx := fx.Azure()
+	k8sFx := fx.Kubernetes()
+
+	lb1 := azureFx.LoadBalancer().WithName("testCluster").Build()
+	lb2 := azureFx.LoadBalancer().WithName("testCluster").
+		WithFrontends(azureFx.FrontendIPConfig("aservice").WithPublicIPID("testCluster-aservice").Build()).
+		Build()
+	lb3 := azureFx.LoadBalancer().WithName("testCluster-internal").
+		WithFrontends(azureFx.FrontendIPConfig("aservice").WithPrivateIP("10.0.0.6").Build()).
+		Build()
+
 	tests := []struct {
 		desc           string
 		service        v1.Service
@@ -249,7 +210,7 @@ func TestGetLoadBalancer(t *testing.T) {
 	}{
 		{
 			desc:           "GetLoadBalancer should return true when only public IP exists",
-			service:        getTestService("service", v1.ProtocolTCP, nil, false, 80),
+			service:        k8sFx.Service().WithUID("service").Build(),
 			existingLBs:    []*armnetwork.LoadBalancer{lb1},
 			pipExists:      true,
 			expectedGotLB:  true,
@@ -257,7 +218,7 @@ func TestGetLoadBalancer(t *testing.T) {
 		},
 		{
 			desc:           "GetLoadBalancer should return false when neither public IP nor LB exists",
-			service:        getTestService("service", v1.ProtocolTCP, nil, false, 80),
+			service:        k8sFx.Service().WithUID("service").Build(),
 			existingLBs:    []*armnetwork.LoadBalancer{lb1},
 			pipExists:      false,
 			expectedGotLB:  false,
@@ -265,7 +226,7 @@ func TestGetLoadBalancer(t *testing.T) {
 		},
 		{
 			desc:          "GetLoadBalancer should return true when external service finds external LB",
-			service:       getTestService("service", v1.ProtocolTCP, nil, false, 80),
+			service:       k8sFx.Service().WithUID("service").Build(),
 			existingLBs:   []*armnetwork.LoadBalancer{lb2},
 			pipExists:     true,
 			expectedGotLB: true,
@@ -277,7 +238,7 @@ func TestGetLoadBalancer(t *testing.T) {
 		},
 		{
 			desc:          "GetLoadBalancer should return true when internal service finds internal LB",
-			service:       getInternalTestService("service", 80),
+			service:       k8sFx.Service().WithUID("service").WithInternalEnabled().Build(),
 			existingLBs:   []*armnetwork.LoadBalancer{lb3},
 			expectedGotLB: true,
 			expectedStatus: &v1.LoadBalancerStatus{
@@ -288,7 +249,7 @@ func TestGetLoadBalancer(t *testing.T) {
 		},
 		{
 			desc:          "GetLoadBalancer should return true when external service finds previous internal LB",
-			service:       getTestService("service", v1.ProtocolTCP, nil, false, 80),
+			service:       k8sFx.Service().WithUID("service").Build(),
 			existingLBs:   []*armnetwork.LoadBalancer{lb3},
 			expectedGotLB: true,
 			expectedStatus: &v1.LoadBalancerStatus{
@@ -298,8 +259,8 @@ func TestGetLoadBalancer(t *testing.T) {
 			},
 		},
 		{
-			desc:          "GetLoadBalancer should return true when external service finds external LB",
-			service:       getInternalTestService("service", 80),
+			desc:          "GetLoadBalancer should return true when internal service finds previous external LB",
+			service:       k8sFx.Service().WithUID("service").WithInternalEnabled().Build(),
 			existingLBs:   []*armnetwork.LoadBalancer{lb2},
 			pipExists:     true,
 			expectedGotLB: true,
@@ -320,12 +281,7 @@ func TestGetLoadBalancer(t *testing.T) {
 			mockPIPsClient := az.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface)
 			if c.pipExists {
 				mockPIPsClient.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.PublicIPAddress{
-					{
-						Name: ptr.To("testCluster-aservice"),
-						Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-							IPAddress: ptr.To("1.2.3.4"),
-						},
-					},
+					ptr.To(azureFx.PublicIPAddress("testCluster-aservice").WithAddress("1.2.3.4").Build()),
 				}, nil)
 			} else {
 				mockPIPsClient.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.PublicIPAddress{}, nil).MaxTimes(2)
@@ -343,6 +299,8 @@ func TestGetLoadBalancer(t *testing.T) {
 }
 
 func TestFindRule(t *testing.T) {
+	azureFx := fixture.NewFixture().Azure()
+
 	tests := []struct {
 		msg          string
 		existingRule []*armnetwork.LoadBalancingRule
@@ -356,275 +314,129 @@ func TestFindRule(t *testing.T) {
 		{
 			msg: "rule names don't match should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("httpProbe1"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						FrontendPort: ptr.To(int32(1)),
-					},
-				},
+				azureFx.LoadBalancingRule("httpProbe1").WithFrontendPort(1).Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("httpProbe2"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					FrontendPort: ptr.To(int32(1)),
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("httpProbe2").WithFrontendPort(1).Build(),
 			expected: false,
 		},
 		{
 			msg: "rule names match while protocols don't should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("httpRule"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						Protocol: to.Ptr(armnetwork.TransportProtocolTCP),
-					},
-				},
+				azureFx.LoadBalancingRule("httpRule").WithProtocol(armnetwork.TransportProtocolTCP).Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("httpRule"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					Protocol: to.Ptr(armnetwork.TransportProtocolUDP),
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("httpRule").WithProtocol(armnetwork.TransportProtocolUDP).Build(),
 			expected: false,
 		},
 		{
 			msg: "rule names match while EnableTCPResets don't should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("httpRule"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						Protocol:       to.Ptr(armnetwork.TransportProtocolTCP),
-						EnableTCPReset: ptr.To(true),
-					},
-				},
+				azureFx.LoadBalancingRule("httpRule").WithProtocol(armnetwork.TransportProtocolTCP).WithEnableTCPReset(true).Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("httpRule"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					Protocol:       to.Ptr(armnetwork.TransportProtocolTCP),
-					EnableTCPReset: ptr.To(false),
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("httpRule").WithProtocol(armnetwork.TransportProtocolTCP).WithEnableTCPReset(false).Build(),
 			expected: false,
 		},
 		{
 			msg: "rule names match while frontend ports don't should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("httpProbe"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						FrontendPort: ptr.To(int32(1)),
-					},
-				},
+				azureFx.LoadBalancingRule("httpProbe").WithFrontendPort(1).Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("httpProbe"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					FrontendPort: ptr.To(int32(2)),
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("httpProbe").WithFrontendPort(2).Build(),
 			expected: false,
 		},
 		{
 			msg: "rule names match while backend ports don't should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("httpProbe"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						BackendPort: ptr.To(int32(1)),
-					},
-				},
+				azureFx.LoadBalancingRule("httpProbe").WithBackendPort(1).Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("httpProbe"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					BackendPort: ptr.To(int32(2)),
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("httpProbe").WithBackendPort(2).Build(),
 			expected: false,
 		},
 		{
 			msg: "rule names match while idletimeout don't should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("httpRule"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						IdleTimeoutInMinutes: ptr.To(int32(1)),
-					},
-				},
+				azureFx.LoadBalancingRule("httpRule").WithIdleTimeoutInMinutes(1).Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("httpRule"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					IdleTimeoutInMinutes: ptr.To(int32(2)),
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("httpRule").WithIdleTimeoutInMinutes(2).Build(),
 			expected: false,
 		},
 		{
 			msg: "rule names match while idletimeout nil should return true",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name:       ptr.To("httpRule"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{},
-				},
+				azureFx.LoadBalancingRule("httpRule").Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("httpRule"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					IdleTimeoutInMinutes: ptr.To(int32(2)),
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("httpRule").WithIdleTimeoutInMinutes(2).Build(),
 			expected: true,
 		},
 		{
 			msg: "rule names match while LoadDistribution don't should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("httpRule"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						LoadDistribution: to.Ptr(armnetwork.LoadDistributionSourceIP),
-					},
-				},
+				azureFx.LoadBalancingRule("httpRule").WithLoadDistribution(armnetwork.LoadDistributionSourceIP).Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("httpRule"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					LoadDistribution: to.Ptr(armnetwork.LoadDistributionDefault),
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("httpRule").WithLoadDistribution(armnetwork.LoadDistributionDefault).Build(),
 			expected: false,
 		},
 		{
 			msg: "rule and probe names match should return true",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("probe1"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						Probe: &armnetwork.SubResource{ID: ptr.To("probe")},
-					},
-				},
+				azureFx.LoadBalancingRule("probe1").WithProbeID("probe").Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("probe1"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					Probe: &armnetwork.SubResource{ID: ptr.To("probe")},
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("probe1").WithProbeID("probe").Build(),
 			expected: true,
 		},
 		{
 			msg: "rule names match while probe don't should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("probe1"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						Probe: nil,
-					},
-				},
+				azureFx.LoadBalancingRule("probe1").Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("probe1"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					Probe: &armnetwork.SubResource{ID: ptr.To("probe")},
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("probe1").WithProbeID("probe").Build(),
 			expected: false,
 		},
 		{
 			msg: "both rule names and LoadBalancingRulePropertiesFormats match should return true",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("matchName"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						BackendPort:      ptr.To(int32(2)),
-						FrontendPort:     ptr.To(int32(2)),
-						LoadDistribution: to.Ptr(armnetwork.LoadDistributionSourceIP),
-					},
-				},
+				azureFx.LoadBalancingRule("matchName").
+					WithBackendPort(2).
+					WithFrontendPort(2).
+					WithLoadDistribution(armnetwork.LoadDistributionSourceIP).
+					Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("matchName"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					BackendPort:      ptr.To(int32(2)),
-					FrontendPort:     ptr.To(int32(2)),
-					LoadDistribution: to.Ptr(armnetwork.LoadDistributionSourceIP),
-				},
-			},
+			curRule: azureFx.LoadBalancingRule("matchName").
+				WithBackendPort(2).
+				WithFrontendPort(2).
+				WithLoadDistribution(armnetwork.LoadDistributionSourceIP).
+				Build(),
 			expected: true,
 		},
 		{
 			msg: "rule and FrontendIPConfiguration names match should return true",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("matchName"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						FrontendIPConfiguration: &armnetwork.SubResource{ID: ptr.To("FrontendIPConfiguration")},
-					},
-				},
+				azureFx.LoadBalancingRule("matchName").WithFrontendIPConfigID("FrontendIPConfiguration").Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("matchName"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					FrontendIPConfiguration: &armnetwork.SubResource{ID: ptr.To("frontendipconfiguration")},
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("matchName").WithFrontendIPConfigID("frontendipconfiguration").Build(),
 			expected: true,
 		},
 		{
 			msg: "rule names match while FrontendIPConfiguration don't should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("matchName"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						FrontendIPConfiguration: &armnetwork.SubResource{ID: ptr.To("FrontendIPConfiguration")},
-					},
-				},
+				azureFx.LoadBalancingRule("matchName").WithFrontendIPConfigID("FrontendIPConfiguration").Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("matchName"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					FrontendIPConfiguration: &armnetwork.SubResource{ID: ptr.To("frontendipconifguration")},
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("matchName").WithFrontendIPConfigID("frontendipconifguration").Build(),
 			expected: false,
 		},
 		{
 			msg: "rule and BackendAddressPool names match should return true",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("matchName"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						BackendAddressPool: &armnetwork.SubResource{ID: ptr.To("BackendAddressPool")},
-					},
-				},
+				azureFx.LoadBalancingRule("matchName").WithBackendAddressPoolID("BackendAddressPool").Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("matchName"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					BackendAddressPool: &armnetwork.SubResource{ID: ptr.To("backendaddresspool")},
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("matchName").WithBackendAddressPoolID("backendaddresspool").Build(),
 			expected: true,
 		},
 		{
 			msg: "rule and Probe names match should return true",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("matchName"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						Probe: &armnetwork.SubResource{ID: ptr.To("Probe")},
-					},
-				},
+				azureFx.LoadBalancingRule("matchName").WithProbeID("Probe").Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("matchName"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					Probe: &armnetwork.SubResource{ID: ptr.To("probe")},
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("matchName").WithProbeID("probe").Build(),
 			expected: true,
 		},
 	}
@@ -638,80 +450,65 @@ func TestFindRule(t *testing.T) {
 }
 
 func TestSubnet(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
 	for i, c := range []struct {
 		desc     string
-		service  *v1.Service
+		service  v1.Service
 		expected *string
 	}{
 		{
 			desc:     "No annotation should return nil",
-			service:  &v1.Service{},
+			service:  k8sFx.Service().Build(),
 			expected: nil,
 		},
 		{
 			desc: "annotation with subnet but no ILB should return nil",
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerInternalSubnet: "subnet",
-					},
-				},
-			},
+			service: k8sFx.Service().
+				WithInternalSubnet("subnet").
+				Build(),
 			expected: nil,
 		},
 		{
 			desc: "annotation with subnet but ILB=false should return nil",
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerInternalSubnet: "subnet",
-						consts.ServiceAnnotationLoadBalancerInternal:       "false",
-					},
-				},
-			},
+			service: k8sFx.Service().
+				WithInternalSubnet("subnet").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerInternal, "false").
+				Build(),
 			expected: nil,
 		},
 		{
 			desc: "annotation with empty subnet should return nil",
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerInternalSubnet: "",
-						consts.ServiceAnnotationLoadBalancerInternal:       "true",
-					},
-				},
-			},
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithInternalSubnet("").
+				Build(),
 			expected: nil,
 		},
 		{
 			desc: "annotation with subnet and ILB should return subnet",
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerInternalSubnet: "subnet",
-						consts.ServiceAnnotationLoadBalancerInternal:       "true",
-					},
-				},
-			},
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithInternalSubnet("subnet").
+				Build(),
 			expected: ptr.To("subnet"),
 		},
 		{
 			desc: "trim surrounding whitespace from the internal subnet",
-			service: &v1.Service{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal:       "true",
-				consts.ServiceAnnotationLoadBalancerInternalSubnet: " \tsubnet \n",
-			}}},
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithInternalSubnet(" \tsubnet \n").
+				Build(),
 			expected: ptr.To("subnet"),
 		},
 		{
 			desc: "return nil for a whitespace-only internal subnet",
-			service: &v1.Service{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal:       "true",
-				consts.ServiceAnnotationLoadBalancerInternalSubnet: " \t\n ",
-			}}},
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithInternalSubnet(" \t\n ").
+				Build(),
 		},
 	} {
-		realValue := getInternalSubnet(c.service)
+		realValue := getInternalSubnet(&c.service)
 		assert.Equal(t, c.expected, realValue, fmt.Sprintf("TestCase[%d]: %s", i, c.desc))
 	}
 }
@@ -719,6 +516,8 @@ func TestSubnet(t *testing.T) {
 func TestEnsureLoadBalancerDeleted(t *testing.T) {
 	const vmCount = 8
 	const availabilitySetCount = 4
+
+	k8sFx := fixture.NewFixture().Kubernetes()
 
 	tests := []struct {
 		desc              string
@@ -729,37 +528,85 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 		flipService       bool
 	}{
 		{
-			desc:        "external service then flipped to internal should be created and deleted successfully",
-			service:     getTestService("service1", v1.ProtocolTCP, nil, false, 80),
+			desc: "external service then flipped to internal should be created and deleted successfully",
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service1").
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				Build(),
 			flipService: true,
 		},
 		{
-			desc:          "internal service then flipped to external should be created and deleted successfully",
-			service:       getInternalTestService("service2", 80),
+			desc: "internal service then flipped to external should be created and deleted successfully",
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service2").
+				WithUID("service2").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithInternalEnabled().
+				Build(),
 			isInternalSvc: true,
 			flipService:   true,
 		},
 		{
-			desc:    "external service should be created and deleted successfully",
-			service: getTestService("service3", v1.ProtocolTCP, nil, false, 80),
+			desc: "external service should be created and deleted successfully",
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service3").
+				WithUID("service3").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				Build(),
 		},
 		{
-			desc:          "internal service should be created and deleted successfully",
-			service:       getInternalTestService("service4", 80),
+			desc: "internal service should be created and deleted successfully",
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service4").
+				WithUID("service4").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithInternalEnabled().
+				Build(),
 			isInternalSvc: true,
 		},
 		{
-			desc:    "annotated service with same resourceGroup should be created and deleted successfully",
-			service: getResourceGroupTestService("service5", "rg", "", 80),
+			desc: "annotated service with same resourceGroup should be created and deleted successfully",
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service5").
+				WithUID("service5").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithLoadBalancerResourceGroup("rg").
+				Build(),
 		},
 		{
-			desc:              "annotated service with different resourceGroup shouldn't be created but should be deleted successfully",
-			service:           getResourceGroupTestService("service6", "random-rg", "1.2.3.4", 80),
+			desc: "annotated service with different resourceGroup shouldn't be created but should be deleted successfully",
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service6").
+				WithUID("service6").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithLoadBalancerResourceGroup("random-rg").
+				WithLoadBalancerIP(v1.IPv4Protocol, "1.2.3.4").
+				Build(),
 			expectCreateError: true,
 		},
 		{
-			desc:              "annotated service with different resourceGroup shouldn't be created but should be deleted successfully",
-			service:           getResourceGroupTestService("service7", "random-rg", "", 80),
+			desc: "annotated service with different resourceGroup shouldn't be created but should be deleted successfully",
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service7").
+				WithUID("service7").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithLoadBalancerResourceGroup("random-rg").
+				Build(),
 			expectCreateError: true,
 			wrongRGAtDelete:   true,
 		},
@@ -788,7 +635,16 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 			}
 
 			expectedLBs := make([]*armnetwork.LoadBalancer, 0)
-			setMockLBs(az, &expectedLBs, "service", 1, i+1, c.isInternalSvc)
+			originalLB := setMockLBs(az, &expectedLBs, "service", 1, i+1, c.isInternalSvc)
+			lbClient := az.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
+			if c.flipService {
+				flippedLB := testClusterName
+				if !c.isInternalSvc {
+					flippedLB += consts.InternalLoadBalancerNameSuffix
+				}
+				lbClient.EXPECT().Get(gomock.Any(), az.ResourceGroup, flippedLB, gomock.Any()).
+					Return(nil, &azcore.ResponseError{StatusCode: http.StatusNotFound})
+			}
 
 			mockPLSRepo := privatelinkservice.NewMockRepository(ctrl)
 			mockPLSRepo.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&armnetwork.PrivateLinkService{ID: to.Ptr(consts.PrivateLinkServiceNotExistID)}, nil).AnyTimes()
@@ -810,11 +666,11 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 			// finally, delete it.
 			if c.wrongRGAtDelete {
 				az.LoadBalancerResourceGroup = "nil"
+			} else {
+				lbClient.EXPECT().Delete(gomock.Any(), az.ResourceGroup, originalLB).Return(nil).Times(1)
 			}
 			if c.flipService {
-				flippedService := flipServiceInternalAnnotation(&service)
-				c.service = *flippedService
-				c.isInternalSvc = !c.isInternalSvc
+				service = *flipServiceInternalAnnotation(&service)
 			}
 			expectedLBs = make([]*armnetwork.LoadBalancer, 0)
 			setMockLBs(az, &expectedLBs, "service", 1, i+1, c.isInternalSvc)
@@ -996,6 +852,8 @@ func TestEnsureLoadBalancerDeletedKeepsDenyAllDestinationsOnMultipleStandardLoad
 }
 
 func TestEnsureLoadBalancerDeletedWithOwnConflictingAdditionalIP(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	const serviceIP = "1.2.3.4"
 
 	ctrl := gomock.NewController(t)
@@ -1060,7 +918,13 @@ func TestEnsureLoadBalancerDeletedWithOwnConflictingAdditionalIP(t *testing.T) {
 			}),
 	)
 
-	service := getTestService("service1", v1.ProtocolTCP, nil, false, 80)
+	service := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service1").
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol).
+		WithPorts(k8sFx.TCPPort(80)).
+		Build()
 	expectedLBs := make([]*armnetwork.LoadBalancer, 0)
 	setMockLBs(az, &expectedLBs, "service", 1, 1, false)
 
@@ -1105,7 +969,10 @@ func TestEnsureLoadBalancerLock(t *testing.T) {
 		az, "holder", "aks-managed-resource-locker", "kube-system", 900,
 	)
 
-	svc := getTestService("service", v1.ProtocolTCP, nil, false, 80)
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service").
+		Build()
 	_, err := az.EnsureLoadBalancer(context.Background(), testClusterName, &svc, nil)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "get lease failed")
@@ -1161,7 +1028,10 @@ func TestEnsureLoadBalancerDeletedLock(t *testing.T) {
 		az, "holder", "aks-managed-resource-locker", "kube-system", 900,
 	)
 
-	svc := getTestService("service", v1.ProtocolTCP, nil, false, 80)
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service").
+		Build()
 	err := az.EnsureLoadBalancerDeleted(context.Background(), testClusterName, &svc)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "get lease failed")
@@ -1487,17 +1357,17 @@ func TestServiceOwnsPublicIP(t *testing.T) {
 
 	for i, c := range tests {
 		t.Run(c.desc, func(t *testing.T) {
-			service := getTestService(c.serviceName, v1.ProtocolTCP, nil, false, 80)
+			serviceFixture := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName(c.serviceName).
+				WithIPFamilies(v1.IPv4Protocol)
 			if c.serviceLBIP != "" {
-				setServiceLoadBalancerIP(&service, c.serviceLBIP)
+				serviceFixture.WithLoadBalancerIP(v1.IPv4Protocol, c.serviceLBIP)
 			}
 			if c.serviceLBName != "" {
-				if service.Annotations == nil {
-					service.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "pip1"}
-				} else {
-					service.Annotations[consts.ServiceAnnotationPIPNameDualStack[false]] = "pip1"
-				}
+				serviceFixture.WithPIPName(v1.IPv4Protocol, c.serviceLBName)
 			}
+			service := serviceFixture.Build()
 			owns, isUserAssignedPIP := serviceOwnsPublicIP(&service, c.pip, c.clusterName)
 			assert.Equal(t, c.expectedOwns, owns, "TestCase[%d]: %s", i, c.desc)
 			assert.Equal(t, c.expectedUserAssignedPIP, isUserAssignedPIP, "TestCase[%d]: %s", i, c.desc)
@@ -1607,7 +1477,11 @@ func TestLoadBalancerResourceNameValidation(t *testing.T) {
 									annotations[consts.ServiceAnnotationLoadBalancerInternal] = "true"
 								}
 							}
-							service := getTestService("test", v1.ProtocolTCP, annotations, false, 80)
+							service := fixture.NewFixture().Kubernetes().Service().
+								WithNamespace(metav1.NamespaceDefault).
+								WithName("test").
+								WithAnnotations(annotations).
+								Build()
 							lookupErr := errors.New("Azure lookup error")
 							if test.valid {
 								// Stop at the first Azure lookup to prove valid names pass validation
@@ -2193,13 +2067,14 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	for _, tc := range []struct {
 		description      string
 		existingLBs      []*armnetwork.LoadBalancer
 		refreshedLBs     []*armnetwork.LoadBalancer
 		existingPIPs     []*armnetwork.PublicIPAddress
 		service          v1.Service
-		local            bool
 		multiSLBConfigs  []config.MultipleStandardLoadBalancerConfiguration
 		expectedLB       *armnetwork.LoadBalancer
 		expectedLBs      []*armnetwork.LoadBalancer
@@ -2232,10 +2107,15 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: getTestServiceWithAnnotation("test1", map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal:       consts.TrueAnnotationValue,
-				consts.ServiceAnnotationLoadBalancerConfigurations: "lb2",
-			}, false),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts([]v1.ServicePort{}...).
+				WithInternalEnabled().
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "lb2").
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -2324,10 +2204,15 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: getTestServiceWithAnnotation("test1", map[string]string{
-				consts.ServiceAnnotationLoadBalancerConfigurations: "lb2",
-			}, false, 80),
-			local: true,
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal).
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "lb2").
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -2486,10 +2371,15 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: getTestService("test1", v1.ProtocolTCP, map[string]string{
-				consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "5.6.7.8",
-			}, false, 80),
-			local: true,
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal).
+				WithLoadBalancerIP(v1.IPv4Protocol, "5.6.7.8").
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -2550,7 +2440,6 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 		{
 			description:      "remove backend pool when a local service switches to opposite-type load balancer",
 			expectedDeleteBP: struct{ LBName, PoolName string }{"lb1", "default-test1"},
-			local:            true,
 			existingLBs: []*armnetwork.LoadBalancer{
 				{
 					Name: ptr.To("lb1"),
@@ -2625,7 +2514,15 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: getInternalTestService("test1", 81),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(81)).
+				WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal).
+				WithInternalEnabled().
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -2720,9 +2617,14 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: getTestService("primary", v1.ProtocolTCP, map[string]string{
-				consts.ServiceAnnotationLoadBalancerConfigurations: "lb2",
-			}, false, 80),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("primary").
+				WithUID("primary").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "lb2").
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -2774,11 +2676,15 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: func() v1.Service {
-				svc := getInternalTestService("primary", 80)
-				svc.Annotations[consts.ServiceAnnotationLoadBalancerConfigurations] = "lb2"
-				return svc
-			}(),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("primary").
+				WithUID("primary").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithInternalEnabled().
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "lb2").
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -2862,9 +2768,14 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: getTestService("svc1", v1.ProtocolTCP, map[string]string{
-				consts.ServiceAnnotationLoadBalancerConfigurations: "lb2",
-			}, false, 80),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("svc1").
+				WithUID("svc1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "lb2").
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -2968,11 +2879,15 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: func() v1.Service {
-				svc := getInternalTestService("svc1", 80)
-				svc.Annotations[consts.ServiceAnnotationLoadBalancerConfigurations] = "lb2"
-				return svc
-			}(),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("svc1").
+				WithUID("svc1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithInternalEnabled().
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "lb2").
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -3077,9 +2992,14 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: getTestService("sharedprimary", v1.ProtocolTCP, map[string]string{
-				consts.ServiceAnnotationLoadBalancerConfigurations: "lb2",
-			}, false, 80),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("sharedprimary").
+				WithUID("sharedprimary").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "lb2").
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -3171,9 +3091,14 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: getTestService("independent", v1.ProtocolTCP, map[string]string{
-				consts.ServiceAnnotationLoadBalancerConfigurations: "lb2",
-			}, false, 82),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("independent").
+				WithUID("independent").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(82)).
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "lb2").
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -3277,11 +3202,15 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: func() v1.Service {
-				svc := getInternalTestService("sharedprimary", 80)
-				svc.Annotations[consts.ServiceAnnotationLoadBalancerConfigurations] = "lb2"
-				return svc
-			}(),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("sharedprimary").
+				WithUID("sharedprimary").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithInternalEnabled().
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "lb2").
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -3364,11 +3293,15 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: func() v1.Service {
-				svc := getInternalTestService("independent", 82)
-				svc.Annotations[consts.ServiceAnnotationLoadBalancerConfigurations] = "lb2"
-				return svc
-			}(),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("independent").
+				WithUID("independent").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(82)).
+				WithInternalEnabled().
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "lb2").
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -3467,11 +3400,15 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: func() v1.Service {
-				svc := getInternalTestService("svc1", 80)
-				svc.Annotations[consts.ServiceAnnotationLoadBalancerIPDualStack[false]] = "10.0.0.99"
-				return svc
-			}(),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("svc1").
+				WithUID("svc1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithInternalEnabled().
+				WithLoadBalancerIP(v1.IPv4Protocol, "10.0.0.99").
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -3544,9 +3481,14 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: getTestServiceWithAnnotation("test1", map[string]string{
-				consts.ServiceAnnotationLoadBalancerConfigurations: "lb2",
-			}, false, 81),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(81)).
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "lb2").
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -3635,7 +3577,14 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: getInternalTestService("test1", 81),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(81)).
+				WithInternalEnabled().
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -3751,7 +3700,13 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: getTestService("test1", v1.ProtocolTCP, nil, false, 81),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(81)).
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -3867,11 +3822,15 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: func() v1.Service {
-				svc := getInternalTestService("test1", 81)
-				svc.Annotations[consts.ServiceAnnotationLoadBalancerConfigurations] = "lb2"
-				return svc
-			}(),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(81)).
+				WithInternalEnabled().
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "lb2").
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -3988,11 +3947,14 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: func() v1.Service {
-				svc := getTestService("test1", v1.ProtocolTCP, nil, false, 81)
-				svc.Annotations[consts.ServiceAnnotationLoadBalancerConfigurations] = "lb2"
-				return svc
-			}(),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(81)).
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "lb2").
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -4137,7 +4099,13 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: getTestService("test1", v1.ProtocolTCP, nil, false, 80),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -4291,7 +4259,14 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: getInternalTestService("test1", 80),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithInternalEnabled().
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "lb1",
@@ -4454,7 +4429,13 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: getTestService("test1", v1.ProtocolTCP, nil, false, 80),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{Name: "lb1"},
 				{
@@ -4609,7 +4590,14 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 					},
 				},
 			},
-			service: getInternalTestService("test1", 80),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithInternalEnabled().
+				Build(),
 			multiSLBConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{Name: "lb1"},
 				{
@@ -4701,10 +4689,6 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 			mockPIPClient := cloud.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface)
 			mockPIPClient.EXPECT().List(gomock.Any(), gomock.Any()).Return(tc.existingPIPs, nil).MaxTimes(2)
 
-			if tc.local {
-				tc.service.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
-			}
-
 			lb, lbs, _, _, _, _, err := cloud.getServiceLoadBalancer(context.TODO(), &tc.service, testClusterName,
 				[]*v1.Node{}, true, tc.existingLBs)
 			assert.Equal(t, tc.expectedError, err)
@@ -4715,12 +4699,13 @@ func TestGetServiceLoadBalancerMultiSLB(t *testing.T) {
 }
 
 func TestGetServiceLoadBalancerCommon(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	testCases := []struct {
 		desc           string
 		SKU            string
 		existingLBs    []*armnetwork.LoadBalancer
 		service        v1.Service
-		annotations    map[string]string
 		expectedLB     *armnetwork.LoadBalancer
 		expectedStatus *v1.LoadBalancerStatus
 		wantLB         bool
@@ -4746,7 +4731,7 @@ func TestGetServiceLoadBalancerCommon(t *testing.T) {
 					},
 				},
 			},
-			service: getTestService("service1", v1.ProtocolTCP, nil, false, 80),
+			service: k8sFx.Service().WithUID("service1").WithIPFamilies(v1.IPv4Protocol).Build(),
 			wantLB:  false,
 			expectedLB: &armnetwork.LoadBalancer{
 				Name: ptr.To("testCluster"),
@@ -4797,9 +4782,12 @@ func TestGetServiceLoadBalancerCommon(t *testing.T) {
 					},
 				},
 			},
-			service:     getTestService("service1", v1.ProtocolTCP, nil, false, 80),
-			annotations: map[string]string{consts.ServiceAnnotationLoadBalancerMode: "__auto__"},
-			wantLB:      true,
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerMode, "__auto__").
+				Build(),
+			wantLB: true,
 			expectedLB: &armnetwork.LoadBalancer{
 				Name: ptr.To("testCluster"),
 				Properties: &armnetwork.LoadBalancerPropertiesFormat{
@@ -4813,7 +4801,7 @@ func TestGetServiceLoadBalancerCommon(t *testing.T) {
 		},
 		{
 			desc:    "getServiceLoadBalancer shall create a new lb otherwise",
-			service: getTestService("service1", v1.ProtocolTCP, nil, false, 80),
+			service: k8sFx.Service().WithUID("service1").WithIPFamilies(v1.IPv4Protocol).Build(),
 			expectedLB: &armnetwork.LoadBalancer{
 				Name:       ptr.To("testCluster"),
 				Location:   ptr.To("westus"),
@@ -4842,7 +4830,7 @@ func TestGetServiceLoadBalancerCommon(t *testing.T) {
 					},
 				},
 			},
-			service: getTestService("service1", v1.ProtocolTCP, nil, false, 80),
+			service: k8sFx.Service().WithUID("service1").WithIPFamilies(v1.IPv4Protocol).Build(),
 			wantLB:  true,
 			expectedLB: &armnetwork.LoadBalancer{
 				Name: ptr.To("TestCluster"),
@@ -4880,9 +4868,6 @@ func TestGetServiceLoadBalancerCommon(t *testing.T) {
 				_, err := az.NetworkClientFactory.GetLoadBalancerClient().CreateOrUpdate(context.TODO(), "rg", *existingLB.Name, *existingLB)
 				assert.NoError(t, err)
 			}
-			if test.annotations != nil {
-				test.service.Annotations = test.annotations
-			}
 			az.LoadBalancerSKU = test.SKU
 			service := test.service
 			lb, _, status, _, exists, _, err := az.getServiceLoadBalancer(context.TODO(), &service, testClusterName,
@@ -4900,7 +4885,7 @@ func TestGetServiceLoadBalancerCommon(t *testing.T) {
 }
 
 func TestGetServiceLoadBalancerWithExtendedLocation(t *testing.T) {
-	service := getTestService("service1", v1.ProtocolTCP, nil, false, 80)
+	service := fixture.NewFixture().Kubernetes().Service().WithUID("service1").Build()
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -4953,14 +4938,15 @@ func TestGetServiceLoadBalancerWithExtendedLocation(t *testing.T) {
 }
 
 func TestIsFrontendIPChanged(t *testing.T) {
+	fx := fixture.NewFixture()
+	azureFx := fx.Azure()
+	k8sFx := fx.Kubernetes()
 
 	testCases := []struct {
 		desc                   string
 		config                 *armnetwork.FrontendIPConfiguration
 		service                v1.Service
 		lbFrontendIPConfigName string
-		annotations            string
-		loadBalancerIP         string
 		existingSubnet         *armnetwork.Subnet
 		existingPIPs           []*armnetwork.PublicIPAddress
 		expectedFlag           bool
@@ -4969,8 +4955,8 @@ func TestIsFrontendIPChanged(t *testing.T) {
 		{
 			desc: "isFrontendIPChanged shall return true if config.Name has a prefix of lb's name and " +
 				"config.Name != lbFrontendIPConfigName",
-			config:                 &armnetwork.FrontendIPConfiguration{Name: ptr.To("atest1-name")},
-			service:                getInternalTestService("test1", 80),
+			config:                 azureFx.FrontendIPConfig("atest1-name").Build(),
+			service:                k8sFx.Service().WithUID("test1").WithInternalEnabled().Build(),
 			lbFrontendIPConfigName: "configName",
 			expectedFlag:           true,
 			expectedError:          false,
@@ -4978,8 +4964,8 @@ func TestIsFrontendIPChanged(t *testing.T) {
 		{
 			desc: "isFrontendIPChanged shall return false if config.Name doesn't have a prefix of lb's name " +
 				"and config.Name != lbFrontendIPConfigName",
-			config:                 &armnetwork.FrontendIPConfiguration{Name: ptr.To("btest1-name")},
-			service:                getInternalTestService("test1", 80),
+			config:                 azureFx.FrontendIPConfig("btest1-name").Build(),
+			service:                k8sFx.Service().WithUID("test1").WithInternalEnabled().Build(),
 			lbFrontendIPConfigName: "configName",
 			expectedFlag:           false,
 			expectedError:          false,
@@ -4987,164 +4973,136 @@ func TestIsFrontendIPChanged(t *testing.T) {
 		{
 			desc: "isFrontendIPChanged shall return false if the service is internal, no loadBalancerIP is given, " +
 				"subnetName == nil and config.PrivateIPAllocationMethod == network.Static",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodStatic),
-				},
-			},
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithPrivateIPAllocationMethod(armnetwork.IPAllocationMethodStatic).
+				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getInternalTestService("test1", 80),
+			service:                k8sFx.Service().WithInternalEnabled().Build(),
 			expectedFlag:           false,
 			expectedError:          false,
 		},
 		{
 			desc: "isFrontendIPChanged shall return false if the service is internal, no loadBalancerIP is given, " +
 				"subnetName == nil and config.PrivateIPAllocationMethod != network.Static",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodDynamic),
-				},
-			},
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithPrivateIPAllocationMethod(armnetwork.IPAllocationMethodDynamic).
+				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getInternalTestService("test1", 80),
+			service:                k8sFx.Service().WithInternalEnabled().Build(),
 			expectedFlag:           false,
 			expectedError:          false,
 		},
 		{
 			desc: "isFrontendIPChanged shall return true if the service is internal and " +
 				"config.Subnet.ID != subnet.ID",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					Subnet: &armnetwork.Subnet{ID: ptr.To("testSubnet")},
-				},
-			},
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithSubnetID("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/otherSubnet").
+				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getInternalTestService("test1", 80),
-			annotations:            "testSubnet",
-			existingSubnet:         &armnetwork.Subnet{ID: ptr.To("testSubnet1")},
-			expectedFlag:           true,
-			expectedError:          false,
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithInternalSubnet("testSubnet").
+				Build(),
+			existingSubnet: &armnetwork.Subnet{ID: ptr.To("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/testSubnet")},
+			expectedFlag:   true,
+		},
+		{
+			desc: "isFrontendIPChanged shall return false if the internal subnet IDs match",
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithSubnetID("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/testSubnet").
+				Build(),
+			lbFrontendIPConfigName: "btest1-name",
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithInternalSubnet("testSubnet").
+				Build(),
+			existingSubnet: &armnetwork.Subnet{ID: ptr.To("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/testSubnet")},
+			expectedFlag:   false,
 		},
 		{
 			desc: "isFrontendIPChanged shall return false if the service is internal, subnet == nil, " +
 				"loadBalancerIP == config.Properties.PrivateIPAddress and config.PrivateIPAllocationMethod != 'static'",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodDynamic),
-					PrivateIPAddress:          ptr.To("1.1.1.1"),
-				},
-			},
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithPrivateIPAllocationMethod(armnetwork.IPAllocationMethodDynamic).
+				WithPrivateIP("1.1.1.1").
+				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getInternalTestService("test1", 80),
-			loadBalancerIP:         "1.1.1.1",
-			expectedFlag:           false,
-			expectedError:          false,
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithLoadBalancerIP(v1.IPv4Protocol, "1.1.1.1").
+				Build(),
+			expectedFlag:  false,
+			expectedError: false,
 		},
 		{
 			desc: "isFrontendIPChanged shall return false if the service is internal, subnet == nil, " +
 				"loadBalancerIP == config.Properties.PrivateIPAddress and config.PrivateIPAllocationMethod == 'static'",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodStatic),
-					PrivateIPAddress:          ptr.To("1.1.1.1"),
-				},
-			},
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithPrivateIPAllocationMethod(armnetwork.IPAllocationMethodStatic).
+				WithPrivateIP("1.1.1.1").
+				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getInternalTestService("test1", 80),
-			loadBalancerIP:         "1.1.1.1",
-			expectedFlag:           false,
-			expectedError:          false,
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithLoadBalancerIP(v1.IPv4Protocol, "1.1.1.1").
+				Build(),
+			expectedFlag:  false,
+			expectedError: false,
 		},
 		{
 			desc: "isFrontendIPChanged shall return true if the service is internal, subnet == nil and " +
 				"loadBalancerIP != config.Properties.PrivateIPAddress",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodStatic),
-					PrivateIPAddress:          ptr.To("1.1.1.2"),
-				},
-			},
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithPrivateIPAllocationMethod(armnetwork.IPAllocationMethodStatic).
+				WithPrivateIP("1.1.1.2").
+				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getInternalTestService("test1", 80),
-			loadBalancerIP:         "1.1.1.1",
-			expectedFlag:           true,
-			expectedError:          false,
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithLoadBalancerIP(v1.IPv4Protocol, "1.1.1.1").
+				Build(),
+			expectedFlag:  true,
+			expectedError: false,
 		},
 		{
-			desc: "isFrontendIPChanged shall return false if config.PublicIPAddress == nil",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name:       ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{},
-			},
+			desc:                   "isFrontendIPChanged shall return false if config.PublicIPAddress == nil",
+			config:                 azureFx.FrontendIPConfig("btest1-name").Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getTestService("test1", v1.ProtocolTCP, nil, false, 80),
-			loadBalancerIP:         "1.1.1.1",
+			service:                k8sFx.Service().WithLoadBalancerIP(v1.IPv4Protocol, "1.1.1.1").Build(),
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					Name: ptr.To("pipName"),
-					ID:   ptr.To("pip"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress: ptr.To("1.1.1.1"),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pipName").WithID("pip").WithAddress("1.1.1.1").Build()),
 			},
 			expectedFlag:  false,
 			expectedError: false,
 		},
 		{
 			desc: "isFrontendIPChanged shall return false if pip.ID == config.PublicIPAddress.ID",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{ID: ptr.To("/subscriptions/subscription" +
-						"/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName")},
-				},
-			},
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithPublicIPID("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName").
+				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getTestService("test1", v1.ProtocolTCP, nil, false, 80),
-			loadBalancerIP:         "1.1.1.1",
+			service:                k8sFx.Service().WithLoadBalancerIP(v1.IPv4Protocol, "1.1.1.1").Build(),
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					Name: ptr.To("pipName"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress: ptr.To("1.1.1.1"),
-					},
-					ID: ptr.To("/subscriptions/subscription" +
-						"/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName"),
-				},
+				ptr.To(azureFx.PublicIPAddress("pipName").
+					WithID("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName").
+					WithAddress("1.1.1.1").
+					Build()),
 			},
 			expectedFlag:  false,
 			expectedError: false,
 		},
 		{
 			desc: "isFrontendIPChanged shall return true if pip.ID != config.PublicIPAddress.ID",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("/subscriptions/subscription" +
-							"/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName1"),
-					},
-				},
-			},
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithPublicIPID("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName1").
+				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getTestService("test1", v1.ProtocolTCP, nil, false, 80),
-			loadBalancerIP:         "1.1.1.1",
+			service:                k8sFx.Service().WithLoadBalancerIP(v1.IPv4Protocol, "1.1.1.1").Build(),
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					Name: ptr.To("pipName"),
-					ID: ptr.To("/subscriptions/subscription" +
-						"/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName2"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress: ptr.To("1.1.1.1"),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pipName").
+					WithID("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName2").
+					WithAddress("1.1.1.1").
+					Build()),
 			},
 			expectedFlag:  true,
 			expectedError: false,
@@ -5157,10 +5115,6 @@ func TestIsFrontendIPChanged(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
 			az := GetTestCloud(ctrl)
-			mockSubnetsClient := az.subnetRepo.(*subnet.MockRepository)
-			mockSubnetsClient.EXPECT().Get(gomock.Any(), "rg", "vnet", "testSubnet").Return(test.existingSubnet, nil).AnyTimes()
-			mockSubnetsClient.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "vnet", "testSubnet", test.existingSubnet).Return(nil).AnyTimes()
-
 			mockPIPsClient := az.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface)
 			mockPIPsClient.EXPECT().CreateOrUpdate(gomock.Any(), "rg", gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
 			for _, existingPIP := range test.existingPIPs {
@@ -5170,12 +5124,8 @@ func TestIsFrontendIPChanged(t *testing.T) {
 				}
 			}
 			mockPIPsClient.EXPECT().List(gomock.Any(), "rg").Return(test.existingPIPs, nil).MaxTimes(2)
-			service := test.service
-			setServiceLoadBalancerIP(&service, test.loadBalancerIP)
-			test.service.Annotations[consts.ServiceAnnotationLoadBalancerInternalSubnet] = test.annotations
-			var subnet armnetwork.Subnet
 			flag, rerr := az.isFrontendIPChanged(context.TODO(), "testCluster", test.config,
-				&service, test.lbFrontendIPConfigName, &subnet)
+				&test.service, test.lbFrontendIPConfigName, test.existingSubnet)
 			if rerr != nil {
 				fmt.Println(rerr.Error())
 			}
@@ -5189,40 +5139,47 @@ func TestDeterminePublicIPName(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
 	testCases := []struct {
 		desc            string
-		loadBalancerIP  string
+		service         v1.Service
 		existingPIPs    []*armnetwork.PublicIPAddress
 		expectedPIPName string
 		expectedError   bool
 		expectNoList    bool
 		isIPv6          bool
-		serviceIPv6     bool
-		annotations     map[string]string
 	}{
 		{
 			desc: "determinePublicIpName shall get public IP from az.getPublicIPName if no specific " +
 				"loadBalancerIP is given",
+			service:         k8sFx.Service().WithUID("test1").Build(),
 			expectedPIPName: "testCluster-atest1",
 			expectedError:   false,
 		},
 		{
-			desc:            "determinePublicIpName shall report error if loadBalancerIP is not in the resource group",
-			loadBalancerIP:  "1.2.3.4",
+			desc: "determinePublicIpName shall report error if loadBalancerIP is not in the resource group",
+			service: k8sFx.Service().
+				WithLoadBalancerIP(v1.IPv4Protocol, "1.2.3.4").
+				Build(),
 			expectedPIPName: "",
 			expectedError:   true,
 		},
 		{
-			desc:            "determinePublicIpName shall report validation error for non-public LoadBalancer IP",
-			loadBalancerIP:  "10.0.0.5",
+			desc: "determinePublicIpName shall report validation error for non-public LoadBalancer IP",
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithLoadBalancerIP(v1.IPv4Protocol, "10.0.0.5").
+				Build(),
 			expectedPIPName: "",
 			expectedError:   true,
 			expectNoList:    true,
 		},
 		{
-			desc: "determinePublicIpName shall return loadBalancerIP in service.Spec if it's in the " +
-				"resource group",
-			loadBalancerIP: "1.2.3.4",
+			desc: "determinePublicIpName shall return the PIP matching the annotated IPv4 address",
+			service: k8sFx.Service().
+				WithLoadBalancerIP(v1.IPv4Protocol, "1.2.3.4").
+				Build(),
 			existingPIPs: []*armnetwork.PublicIPAddress{
 				{
 					Name: ptr.To("pipName"),
@@ -5236,12 +5193,12 @@ func TestDeterminePublicIPName(t *testing.T) {
 		},
 		{
 			desc: "determinePublicIpName shall use IPv6 pip annotation for IPv6 single stack service",
-			annotations: map[string]string{
-				consts.ServiceAnnotationPIPNameDualStack[true]: "service-lb-public-IP3dbe-v6",
-			},
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv6Protocol).
+				WithPIPName(v1.IPv6Protocol, "service-lb-public-IP3dbe-v6").
+				Build(),
 			expectedPIPName: "service-lb-public-IP3dbe-v6",
 			isIPv6:          true,
-			serviceIPv6:     true,
 			expectedError:   false,
 		},
 	}
@@ -5249,8 +5206,6 @@ func TestDeterminePublicIPName(t *testing.T) {
 	for _, test := range testCases {
 		t.Run(test.desc, func(t *testing.T) {
 			az := GetTestCloud(ctrl)
-			service := getTestService("test1", v1.ProtocolTCP, test.annotations, test.serviceIPv6, 80)
-			setServiceLoadBalancerIP(&service, test.loadBalancerIP)
 
 			mockPIPsClient := az.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface)
 			if !test.expectNoList {
@@ -5262,7 +5217,7 @@ func TestDeterminePublicIPName(t *testing.T) {
 				_, err := az.NetworkClientFactory.GetPublicIPAddressClient().CreateOrUpdate(context.TODO(), "rg", *existingPIP.Name, *existingPIP)
 				assert.NoError(t, err)
 			}
-			pipName, _, err := az.determinePublicIPName(context.TODO(), "testCluster", &service, test.isIPv6)
+			pipName, _, err := az.determinePublicIPName(context.TODO(), "testCluster", &test.service, test.isIPv6)
 			assert.Equal(t, test.expectedPIPName, pipName)
 			assert.Equal(t, test.expectedError, err != nil)
 			if test.expectNoList {
@@ -5277,360 +5232,655 @@ func TestReconcileLoadBalancerRuleCommon(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	fx := fixture.NewFixture()
+	k8sFx := fx.Kubernetes()
+	azureFx := fx.Azure()
+	sctp80 := v1.ServicePort{Name: "port-sctp-80", Protocol: v1.ProtocolSCTP, Port: 80, NodePort: getBackendPort(80)}
+
+	const probeIDPrefix = "/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/loadBalancers/lbname/probes/"
+
+	tcp80IPv4 := func() *fixture.AzureLoadBalancingRuleFixture {
+		return azureFx.LoadBalancingRule("atest1-TCP-80").
+			WithProtocol(armnetwork.TransportProtocolTCP).
+			WithFrontendIPConfigID("frontendIPConfigID").
+			WithBackendAddressPoolID("backendPoolID").
+			WithLoadDistribution(armnetwork.LoadDistributionDefault).
+			WithFrontendPort(80).
+			WithBackendPort(80).
+			WithEnableFloatingIP(true).
+			WithDisableOutboundSnat(false).
+			WithIdleTimeoutInMinutes(4).
+			WithProbeID(probeIDPrefix + "atest1-TCP-80")
+	}
+	tcp80IPv6 := func() *fixture.AzureLoadBalancingRuleFixture {
+		return azureFx.LoadBalancingRule("atest1-TCP-80-IPv6").
+			WithProtocol(armnetwork.TransportProtocolTCP).
+			WithFrontendIPConfigID("frontendIPConfigID-IPv6").
+			WithBackendAddressPoolID("backendPoolID-IPv6").
+			WithLoadDistribution(armnetwork.LoadDistributionDefault).
+			WithFrontendPort(80).
+			WithBackendPort(80).
+			WithEnableFloatingIP(true).
+			WithDisableOutboundSnat(false).
+			WithIdleTimeoutInMinutes(4).
+			WithProbeID(probeIDPrefix + "atest1-TCP-80-IPv6")
+	}
+	tcp80RulesResetUnset := func() map[bool][]*armnetwork.LoadBalancingRule {
+		return map[bool][]*armnetwork.LoadBalancingRule{
+			consts.IPVersionIPv4: {tcp80IPv4().Build()},
+			consts.IPVersionIPv6: {tcp80IPv6().Build()},
+		}
+	}
+	tcp80RulesWithReset := func() map[bool][]*armnetwork.LoadBalancingRule {
+		return map[bool][]*armnetwork.LoadBalancingRule{
+			consts.IPVersionIPv4: {tcp80IPv4().WithEnableTCPReset(true).Build()},
+			consts.IPVersionIPv6: {tcp80IPv6().WithEnableTCPReset(true).Build()},
+		}
+	}
+
+	haTCPRules := func() map[bool][]*armnetwork.LoadBalancingRule {
+		return map[bool][]*armnetwork.LoadBalancingRule{
+			consts.IPVersionIPv4: {
+				tcp80IPv4().
+					WithProtocol(armnetwork.TransportProtocolAll).
+					WithFrontendPort(0).
+					WithBackendPort(0).
+					WithEnableTCPReset(true).
+					Build(),
+			},
+			consts.IPVersionIPv6: {
+				tcp80IPv6().
+					WithProtocol(armnetwork.TransportProtocolAll).
+					WithFrontendPort(0).
+					WithBackendPort(0).
+					WithEnableFloatingIP(false).
+					WithEnableTCPReset(true).
+					Build(),
+			},
+		}
+	}
+
+	tcp80And8000Rules := func() map[bool][]*armnetwork.LoadBalancingRule {
+		return map[bool][]*armnetwork.LoadBalancingRule{
+			consts.IPVersionIPv4: {
+				tcp80IPv4().Build(),
+				azureFx.LoadBalancingRule("atest1-TCP-8000").
+					WithProtocol(armnetwork.TransportProtocolTCP).
+					WithFrontendIPConfigID("frontendIPConfigID").
+					WithBackendAddressPoolID("backendPoolID").
+					WithLoadDistribution(armnetwork.LoadDistributionDefault).
+					WithFrontendPort(8000).
+					WithBackendPort(8000).
+					WithEnableFloatingIP(true).
+					WithDisableOutboundSnat(false).
+					WithIdleTimeoutInMinutes(4).
+					WithProbeID(probeIDPrefix + "atest1-TCP-8000").
+					Build(),
+			},
+			consts.IPVersionIPv6: {
+				tcp80IPv6().Build(),
+				azureFx.LoadBalancingRule("atest1-TCP-8000-IPv6").
+					WithProtocol(armnetwork.TransportProtocolTCP).
+					WithFrontendIPConfigID("frontendIPConfigID-IPv6").
+					WithBackendAddressPoolID("backendPoolID-IPv6").
+					WithLoadDistribution(armnetwork.LoadDistributionDefault).
+					WithFrontendPort(8000).
+					WithBackendPort(8000).
+					WithEnableFloatingIP(true).
+					WithDisableOutboundSnat(false).
+					WithIdleTimeoutInMinutes(4).
+					WithProbeID(probeIDPrefix + "atest1-TCP-8000-IPv6").
+					Build(),
+			},
+		}
+	}
+
+	const localProbeID = probeIDPrefix + "atest1-TCP-34567"
+	localRules := make(map[bool][]*armnetwork.LoadBalancingRule)
+	for _, port := range []int32{80, 443, 421} {
+		localRules[consts.IPVersionIPv4] = append(localRules[consts.IPVersionIPv4],
+			azureFx.LoadBalancingRule(fmt.Sprintf("atest1-TCP-%d", port)).
+				WithProtocol(armnetwork.TransportProtocolTCP).
+				WithFrontendIPConfigID("frontendIPConfigID").
+				WithBackendAddressPoolID("backendPoolID").
+				WithLoadDistribution(armnetwork.LoadDistributionDefault).
+				WithFrontendPort(port).
+				WithBackendPort(port).
+				WithEnableFloatingIP(true).
+				WithEnableTCPReset(true).
+				WithDisableOutboundSnat(false).
+				WithIdleTimeoutInMinutes(4).
+				WithProbeID(localProbeID).
+				Build())
+		localRules[consts.IPVersionIPv6] = append(localRules[consts.IPVersionIPv6],
+			azureFx.LoadBalancingRule(fmt.Sprintf("atest1-TCP-%d-IPv6", port)).
+				WithProtocol(armnetwork.TransportProtocolTCP).
+				WithFrontendIPConfigID("frontendIPConfigID-IPv6").
+				WithBackendAddressPoolID("backendPoolID-IPv6").
+				WithLoadDistribution(armnetwork.LoadDistributionDefault).
+				WithFrontendPort(port).
+				WithBackendPort(port).
+				WithEnableFloatingIP(true).
+				WithEnableTCPReset(true).
+				WithDisableOutboundSnat(false).
+				WithIdleTimeoutInMinutes(4).
+				WithProbeID(localProbeID+"-IPv6").
+				Build())
+	}
+
 	testCases := []struct {
 		desc            string
 		service         v1.Service
 		loadBalancerSKU string
-		probeProtocol   string
-		probePath       string
+		appProtocol     string
 		expectedProbes  map[bool][]*armnetwork.Probe
 		expectedRules   map[bool][]*armnetwork.LoadBalancingRule
 		expectedErr     bool
 	}{
 		{
-			desc:            "getExpectedLBRules shall return corresponding probe and lbRule(blb)",
-			service:         getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{}, 80),
+			desc: "getExpectedLBRules shall return corresponding probe and lbRule(blb)",
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				Build(),
 			loadBalancerSKU: "basic",
 			expectedProbes:  getDefaultTestProbes("Tcp", ""),
-			expectedRules:   getDefaultTestRules(false),
+			expectedRules:   tcp80RulesResetUnset(),
 		},
 		{
-			desc:            "getExpectedLBRules shall return tcp probe on non supported protocols when basic lb SKU is used",
-			service:         getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{}, 80),
+			desc: "getExpectedLBRules shall return tcp probe on non supported protocols when basic lb SKU is used",
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				Build(),
 			loadBalancerSKU: "basic",
-			probeProtocol:   "Mongodb",
-			expectedRules:   getDefaultTestRules(false),
+			appProtocol:     "Mongodb",
+			expectedRules:   tcp80RulesResetUnset(),
 			expectedProbes:  getDefaultTestProbes("Tcp", ""),
 		},
 		{
-			desc:            "getExpectedLBRules shall return tcp probe on https protocols when basic lb SKU is used",
-			service:         getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{}, 80),
+			desc: "getExpectedLBRules shall return tcp probe on https protocols when basic lb SKU is used",
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				Build(),
 			loadBalancerSKU: "basic",
-			probeProtocol:   "Https",
-			expectedRules:   getDefaultTestRules(false),
+			appProtocol:     "Https",
+			expectedRules:   tcp80RulesResetUnset(),
 			expectedProbes:  getDefaultTestProbes("Tcp", ""),
 		},
 		{
-			desc:            "getExpectedLBRules shall return error (slb with external mode and SCTP)",
-			service:         getTestServiceDualStack("test1", v1.ProtocolSCTP, map[string]string{}, 80),
+			desc: "getExpectedLBRules shall return error (slb with external mode and SCTP)",
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(sctp80).
+				Build(),
 			loadBalancerSKU: "standard",
 			expectedErr:     true,
 		},
 		{
-			desc:            "getExpectedLBRules shall return corresponding probe and lbRule(slb with tcp reset)",
-			service:         getTestServiceDualStack("test1", v1.ProtocolTCP, nil, 80),
+			desc: "getExpectedLBRules shall return corresponding probe and lbRule(slb with tcp reset)",
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				Build(),
 			loadBalancerSKU: "standard",
 			expectedProbes:  getDefaultTestProbes("Tcp", ""),
-			expectedRules:   getDefaultTestRules(true),
+			expectedRules:   tcp80RulesWithReset(),
 		},
 		{
-			desc:            "getExpectedLBRules shall respect the probe protocol and path configuration in the config file",
-			service:         getTestServiceDualStack("test1", v1.ProtocolTCP, nil, 80),
+			desc: "getExpectedLBRules shall respect the probe protocol and path configuration in the config file",
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath), "/healthy").
+				Build(),
 			loadBalancerSKU: "standard",
-			probeProtocol:   "Http",
-			probePath:       "/healthy",
+			appProtocol:     "Http",
 			expectedProbes:  getDefaultTestProbes("Http", "/healthy"),
-			expectedRules:   getDefaultTestRules(true),
+			expectedRules:   tcp80RulesWithReset(),
 		},
 		{
-			desc:            "getExpectedLBRules shall respect the probe protocol and path configuration in the config file",
-			service:         getTestServiceDualStack("test1", v1.ProtocolTCP, nil, 80),
+			desc: "getExpectedLBRules shall respect the probe protocol and path configuration in the config file",
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath), "/healthy1").
+				Build(),
 			loadBalancerSKU: "standard",
-			probeProtocol:   "Https",
-			probePath:       "/healthy1",
+			appProtocol:     "Https",
 			expectedProbes:  getDefaultTestProbes("Https", "/healthy1"),
-			expectedRules:   getDefaultTestRules(true),
+			expectedRules:   tcp80RulesWithReset(),
 		},
 		{
 			desc: "getExpectedLBRules shall return corresponding probe and lbRule (slb with IPv6)",
-			service: getTestService("test1", v1.ProtocolTCP, map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal: "true",
-			}, true, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithInternalEnabled().
+				Build(),
 			loadBalancerSKU: "standard",
 			expectedProbes: map[bool][]*armnetwork.Probe{
-				// Use false as IPv6 param but it is a IPv6 probe.
-				true: {getTestProbe("Tcp", "", ptr.To(int32(5)), ptr.To(int32(80)), ptr.To(int32(10080)), ptr.To(int32(2)), false)},
+				// Single-stack probes have no IPv6 suffix.
+				consts.IPVersionIPv6: {getTestProbe("Tcp", "", ptr.To(int32(5)), ptr.To(int32(80)), ptr.To(int32(10080)), ptr.To(int32(2)), false)},
 			},
-			expectedRules: getDefaultInternalIPv6Rules(true),
+			expectedRules: map[bool][]*armnetwork.LoadBalancingRule{
+				// IPv6-only rules retain unsuffixed rule, frontend and probe names.
+				consts.IPVersionIPv6: {
+					azureFx.LoadBalancingRule("atest1-TCP-80").
+						WithProtocol(armnetwork.TransportProtocolTCP).
+						WithFrontendIPConfigID("frontendIPConfigID").
+						WithBackendAddressPoolID("backendPoolID-IPv6").
+						WithLoadDistribution(armnetwork.LoadDistributionDefault).
+						WithFrontendPort(80).
+						WithBackendPort(10080).
+						WithEnableFloatingIP(false).
+						WithEnableTCPReset(true).
+						WithDisableOutboundSnat(false).
+						WithIdleTimeoutInMinutes(4).
+						WithProbeID(probeIDPrefix + "atest1-TCP-80").
+						Build(),
+				},
+			},
 		},
 		{
 			desc: "getExpectedLBRules shall return corresponding probe and lbRule (slb with HA enabled)",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.ServiceAnnotationLoadBalancerEnableHighAvailabilityPorts: "true",
-				consts.ServiceAnnotationLoadBalancerInternal:                    "true",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerEnableHighAvailabilityPorts, "true").
+				WithInternalEnabled().
+				Build(),
 			loadBalancerSKU: "standard",
 			expectedProbes:  getDefaultTestProbes("Tcp", ""),
-			expectedRules: map[bool][]*armnetwork.LoadBalancingRule{
-				consts.IPVersionIPv4: getHATestRules(true, true, v1.ProtocolTCP, consts.IPVersionIPv4, true),
-				consts.IPVersionIPv6: getHATestRules(true, true, v1.ProtocolTCP, consts.IPVersionIPv6, true),
-			},
+			expectedRules:   haTCPRules(),
 		},
 		{
 			desc: "getExpectedLBRules shall return corresponding probe and lbRule (slb with HA mode and SCTP)",
-			service: getTestServiceDualStack("test1", v1.ProtocolSCTP, map[string]string{
-				consts.ServiceAnnotationLoadBalancerEnableHighAvailabilityPorts: "true",
-				consts.ServiceAnnotationLoadBalancerInternal:                    "true",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(sctp80).
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerEnableHighAvailabilityPorts, "true").
+				WithInternalEnabled().
+				Build(),
 			loadBalancerSKU: "standard",
 			expectedRules: map[bool][]*armnetwork.LoadBalancingRule{
-				consts.IPVersionIPv4: getHATestRules(true, false, v1.ProtocolSCTP, consts.IPVersionIPv4, true),
-				consts.IPVersionIPv6: getHATestRules(true, false, v1.ProtocolSCTP, consts.IPVersionIPv6, true),
+				consts.IPVersionIPv4: {
+					azureFx.LoadBalancingRule("atest1-SCTP-80").
+						WithProtocol(armnetwork.TransportProtocolAll).
+						WithFrontendIPConfigID("frontendIPConfigID").
+						WithBackendAddressPoolID("backendPoolID").
+						WithLoadDistribution(armnetwork.LoadDistributionDefault).
+						WithFrontendPort(0).
+						WithBackendPort(0).
+						WithEnableFloatingIP(true).
+						WithEnableTCPReset(true).
+						WithDisableOutboundSnat(false).
+						WithIdleTimeoutInMinutes(4).
+						Build(),
+				},
+				consts.IPVersionIPv6: {
+					azureFx.LoadBalancingRule("atest1-SCTP-80-IPv6").
+						WithProtocol(armnetwork.TransportProtocolAll).
+						WithFrontendIPConfigID("frontendIPConfigID-IPv6").
+						WithBackendAddressPoolID("backendPoolID-IPv6").
+						WithLoadDistribution(armnetwork.LoadDistributionDefault).
+						WithFrontendPort(0).
+						WithBackendPort(0).
+						WithEnableFloatingIP(false).
+						WithEnableTCPReset(true).
+						WithDisableOutboundSnat(false).
+						WithIdleTimeoutInMinutes(4).
+						Build(),
+				},
 			},
 		},
 		{
 			desc: "getExpectedLBRules shall return corresponding probe and lbRule (slb with HA enabled multi-ports services)",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.ServiceAnnotationLoadBalancerEnableHighAvailabilityPorts: "true",
-				consts.ServiceAnnotationLoadBalancerInternal:                    "true",
-			}, 80, 8080),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80), k8sFx.TCPPort(8080)).
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerEnableHighAvailabilityPorts, "true").
+				WithInternalEnabled().
+				Build(),
 			loadBalancerSKU: "standard",
 			expectedProbes:  getDefaultTestProbes("Tcp", ""),
-			expectedRules: map[bool][]*armnetwork.LoadBalancingRule{
-				consts.IPVersionIPv4: getHATestRules(true, true, v1.ProtocolTCP, consts.IPVersionIPv4, true),
-				consts.IPVersionIPv6: getHATestRules(true, true, v1.ProtocolTCP, consts.IPVersionIPv6, true),
-			},
+			expectedRules:   haTCPRules(),
 		},
 		{
-			desc:            "getExpectedLBRules should leave probe path empty when using TCP probe",
-			service:         getTestServiceDualStack("test1", v1.ProtocolTCP, nil, 80),
+			desc: "getExpectedLBRules should leave probe path empty when using TCP probe",
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				Build(),
 			loadBalancerSKU: "standard",
-			probeProtocol:   "Tcp",
+			appProtocol:     "Tcp",
 			expectedProbes:  getDefaultTestProbes("Tcp", ""),
-			expectedRules:   getDefaultTestRules(true),
-		},
-		{
-			desc: "getExpectedLBRules should return tcp probe when invalid protocol is defined",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath): "/healthy1",
-			}, 80),
-			loadBalancerSKU: "standard",
-			probeProtocol:   "TCP1",
-			expectedProbes:  getDefaultTestProbes("Tcp", ""),
-			expectedRules:   getDefaultTestRules(true),
+			expectedRules:   tcp80RulesWithReset(),
 		},
 		{
 			desc: "getExpectedLBRules should return tcp probe when invalid protocol is defined",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath): "/healthy1",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath), "/healthy1").
+				Build(),
+			loadBalancerSKU: "standard",
+			appProtocol:     "TCP1",
+			expectedProbes:  getDefaultTestProbes("Tcp", ""),
+			expectedRules:   tcp80RulesWithReset(),
+		},
+		{
+			desc: "getExpectedLBRules should return tcp probe when invalid protocol is defined",
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath), "/healthy1").
+				Build(),
 			loadBalancerSKU: "basic",
-			probeProtocol:   "TCP1",
+			appProtocol:     "TCP1",
 			expectedProbes:  getDefaultTestProbes("Tcp", ""),
-			expectedRules:   getDefaultTestRules(false),
+			expectedRules:   tcp80RulesResetUnset(),
 		},
 		{
 			desc: "getExpectedLBRules should return correct rule when deprecated annotations are added",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath): "/healthy1",
-				consts.ServiceAnnotationLoadBalancerHealthProbeProtocol:                              "https",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath), "/healthy1").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerHealthProbeProtocol, "https").
+				Build(),
 			loadBalancerSKU: "standard",
 			expectedProbes:  getDefaultTestProbes("Https", "/healthy1"),
-			expectedRules:   getDefaultTestRules(true),
+			expectedRules:   tcp80RulesWithReset(),
 		},
 		{
 			desc: "getExpectedLBRules should return correct rule when deprecated annotations are added",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath): "/healthy1",
-				consts.ServiceAnnotationLoadBalancerHealthProbeProtocol:                              "http",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath), "/healthy1").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerHealthProbeProtocol, "http").
+				Build(),
 			loadBalancerSKU: "standard",
 			expectedProbes:  getDefaultTestProbes("Http", "/healthy1"),
-			expectedRules:   getDefaultTestRules(true),
+			expectedRules:   tcp80RulesWithReset(),
 		},
 		{
 			desc: "getExpectedLBRules should return correct rule when deprecated annotations are added",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath): "/healthy1",
-				consts.ServiceAnnotationLoadBalancerHealthProbeProtocol:                              "tcp",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath), "/healthy1").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerHealthProbeProtocol, "tcp").
+				Build(),
 			loadBalancerSKU: "standard",
 			expectedProbes:  getDefaultTestProbes("Tcp", ""),
-			expectedRules:   getDefaultTestRules(true),
+			expectedRules:   tcp80RulesWithReset(),
 		},
 		{
 			desc: "getExpectedLBRules should return correct rule when deprecated annotations are added",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath): "/healthy1",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath), "/healthy1").
+				Build(),
 			loadBalancerSKU: "standard",
-			probeProtocol:   "Https",
+			appProtocol:     "Https",
 			expectedProbes:  getDefaultTestProbes("Https", "/healthy1"),
-			expectedRules:   getDefaultTestRules(true),
+			expectedRules:   tcp80RulesWithReset(),
 		},
 		{
 			desc: "getExpectedLBRules should overwrite value defined in deprecated annotation when deprecated annotations and probe path are defined",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath:                           "/healthy1",
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath): "/healthy2",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath, "/healthy1").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath), "/healthy2").
+				Build(),
 			loadBalancerSKU: "standard",
-			probeProtocol:   "Https",
+			appProtocol:     "Https",
 			expectedProbes:  getDefaultTestProbes("Https", "/healthy2"),
-			expectedRules:   getDefaultTestRules(true),
+			expectedRules:   tcp80RulesWithReset(),
 		},
 		{
 			desc: "getExpectedLBRules should return error when probe interval * num > 120",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval): "10",
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe):    "20",
-				consts.ServiceAnnotationLoadBalancerHealthProbeProtocol:                                "https",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval), "10").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe), "20").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerHealthProbeProtocol, "https").
+				Build(),
 			loadBalancerSKU: "standard",
-			probeProtocol:   "Tcp",
+			appProtocol:     "Tcp",
 			expectedErr:     true,
 		},
 		{
 			desc: "getExpectedLBRules should return error when probe interval * num ==  120",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval): "10",
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe):    "20",
-				consts.ServiceAnnotationLoadBalancerHealthProbeProtocol:                                "tcp",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval), "10").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe), "20").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerHealthProbeProtocol, "tcp").
+				Build(),
 			loadBalancerSKU: "standard",
-			probeProtocol:   "Tcp",
+			appProtocol:     "Tcp",
 			expectedErr:     true,
 		},
 		{
 			desc: "getExpectedLBRules should return correct rule when health probe annotations are added",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval): "20",
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe):    "5",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval), "20").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe), "5").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath), "/healthy1").
+				Build(),
 			loadBalancerSKU: "standard",
-			probeProtocol:   "Https",
-			probePath:       "/healthy1",
+			appProtocol:     "Https",
 			expectedProbes:  getTestProbes("Https", "/healthy1", ptr.To(int32(20)), ptr.To(int32(80)), ptr.To(int32(10080)), ptr.To(int32(5))),
-			expectedRules:   getDefaultTestRules(true),
+			expectedRules:   tcp80RulesWithReset(),
 		},
 		{
 			desc: "getExpectedLBRules should return correct rule when health probe annotations are added,default path should be /",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval): "20",
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe):    "5",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval), "20").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe), "5").
+				Build(),
 			loadBalancerSKU: "standard",
-			probeProtocol:   "Http",
+			appProtocol:     "Http",
 			expectedProbes:  getTestProbes("Http", "/", ptr.To(int32(20)), ptr.To(int32(80)), ptr.To(int32(10080)), ptr.To(int32(5))),
-			expectedRules:   getDefaultTestRules(true),
+			expectedRules:   tcp80RulesWithReset(),
 		},
 		{
 			desc: "getExpectedLBRules should return correct rule when tcp health probe annotations are added",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval): "20",
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe):    "5",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval), "20").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe), "5").
+				Build(),
 			loadBalancerSKU: "standard",
-			probeProtocol:   "Tcp",
+			appProtocol:     "Tcp",
 			expectedProbes:  getTestProbes("Tcp", "", ptr.To(int32(20)), ptr.To(int32(80)), ptr.To(int32(10080)), ptr.To(int32(5))),
-			expectedRules:   getDefaultTestRules(true),
+			expectedRules:   tcp80RulesWithReset(),
 		},
 		{
 			desc: "getExpectedLBRules should return error when invalid tcp health probe annotations are added",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval): "20",
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe):    "5a",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval), "20").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe), "5a").
+				Build(),
 			loadBalancerSKU: "standard",
-			probeProtocol:   "Tcp",
+			appProtocol:     "Tcp",
 			expectedErr:     true,
 		},
 		{
 			desc: "getExpectedLBRules should return error when invalid tcp health probe annotations are added",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval): "1",
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe):    "5",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval), "1").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe), "5").
+				Build(),
 			loadBalancerSKU: "standard",
-			probeProtocol:   "Tcp",
+			appProtocol:     "Tcp",
 			expectedErr:     true,
 		},
 		{
 			desc: "getExpectedLBRules should return error when invalid tcp health probe annotations are added",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval): "10",
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe):    "1",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval), "10").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe), "1").
+				Build(),
 			loadBalancerSKU: "standard",
-			probeProtocol:   "Tcp",
+			appProtocol:     "Tcp",
 			expectedErr:     true,
 		},
 		{
 			desc: "getExpectedLBRules should return error when invalid tcp health probe annotations are added",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval): "10",
-				consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe):    "20",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval), "10").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe), "20").
+				Build(),
 			loadBalancerSKU: "standard",
-			probeProtocol:   "Tcp",
+			appProtocol:     "Tcp",
 			expectedErr:     true,
 		},
 		{
-			desc:            "getExpectedLBRules should return correct rule when floating ip annotations are added",
-			service:         getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{consts.ServiceAnnotationDisableLoadBalancerFloatingIP: "true"}, 80),
+			desc: "getExpectedLBRules should return correct rule when floating ip annotations are added",
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithDisableFloatingIP().
+				Build(),
 			loadBalancerSKU: "basic",
 			expectedRules: map[bool][]*armnetwork.LoadBalancingRule{
-				consts.IPVersionIPv4: {getFloatingIPTestRule(false, false, 80, consts.IPVersionIPv4)},
-				consts.IPVersionIPv6: {getFloatingIPTestRule(false, false, 80, consts.IPVersionIPv6)},
+				consts.IPVersionIPv4: {
+					tcp80IPv4().WithBackendPort(10080).WithEnableFloatingIP(false).Build(),
+				},
+				consts.IPVersionIPv6: {
+					tcp80IPv6().WithBackendPort(10080).WithEnableFloatingIP(false).Build(),
+				},
 			},
 			expectedProbes: getDefaultTestProbes("Tcp", ""),
 		},
 		{
 			desc: "getExpectedLBRules should prioritize port specific probe protocol over defaults",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				"service.beta.kubernetes.io/port_80_health-probe_protocol": "HtTp",
-			}, 80),
-			expectedRules:  getDefaultTestRules(false),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation("service.beta.kubernetes.io/port_80_health-probe_protocol", "HtTp").
+				Build(),
+			expectedRules:  tcp80RulesResetUnset(),
 			expectedProbes: getDefaultTestProbes("Http", "/"),
 		},
 		{
 			desc: "getExpectedLBRules should disable tcp reset when annotation is set",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				"service.beta.kubernetes.io/azure-load-balancer-disable-tcp-reset": "true",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation("service.beta.kubernetes.io/azure-load-balancer-disable-tcp-reset", "true").
+				Build(),
 			loadBalancerSKU: "standard",
-			expectedRules:   getTCPResetTestRules(false),
-			expectedProbes:  getDefaultTestProbes("Tcp", ""),
+			expectedRules: map[bool][]*armnetwork.LoadBalancingRule{
+				consts.IPVersionIPv4: {
+					tcp80IPv4().WithEnableTCPReset(false).Build(),
+				},
+				consts.IPVersionIPv6: {
+					tcp80IPv6().WithEnableTCPReset(false).Build(),
+				},
+			},
+			expectedProbes: getDefaultTestProbes("Tcp", ""),
 		},
 		{
 			desc: "getExpectedLBRules should prioritize port specific probe protocol over appProtocol",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				"service.beta.kubernetes.io/port_80_health-probe_protocol": "HtTp",
-			}, 80),
-			probeProtocol:  "Mongodb",
-			expectedRules:  getDefaultTestRules(false),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol), "HtTp").
+				Build(),
+			appProtocol:    "Mongodb",
+			expectedRules:  tcp80RulesResetUnset(),
 			expectedProbes: getDefaultTestProbes("Http", "/"),
 		},
 		{
 			desc: "getExpectedLBRules should prioritize port specific probe protocol over deprecated annotation",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				"service.beta.kubernetes.io/port_80_health-probe_protocol":             "HtTpS",
-				"service.beta.kubernetes.io/azure-load-balancer-health-probe-protocol": "TcP",
-			}, 80),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol), "HtTpS").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerHealthProbeProtocol, "TcP").
+				Build(),
 			loadBalancerSKU: "standard",
-			probeProtocol:   "Https",
-			expectedRules:   getDefaultTestRules(true),
+			appProtocol:     "Https",
+			expectedRules:   tcp80RulesWithReset(),
 			expectedProbes:  getDefaultTestProbes("Https", "/"),
 		},
 		{
 			desc: "getExpectedLBRules should default to Tcp on invalid port specific probe protocol",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				"service.beta.kubernetes.io/port_80_health-probe_protocol": "FooBar",
-			}, 80),
-			probeProtocol:  "Http",
-			expectedRules:  getDefaultTestRules(false),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol), "FooBar").
+				Build(),
+			appProtocol:    "Http",
+			expectedRules:  tcp80RulesResetUnset(),
 			expectedProbes: getDefaultTestProbes("Tcp", ""),
 		},
 		{
 			desc: "getExpectedLBRules should support customize health probe port in multi-port service",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				"service.beta.kubernetes.io/port_8000_health-probe_port": "port-tcp-80",
-			}, 80, 8000),
-			expectedRules: map[bool][]*armnetwork.LoadBalancingRule{
-				consts.IPVersionIPv4: {getTestRule(false, 80, consts.IPVersionIPv4), getTestRule(false, 8000, consts.IPVersionIPv4)},
-				consts.IPVersionIPv6: {getTestRule(false, 80, consts.IPVersionIPv6), getTestRule(false, 8000, consts.IPVersionIPv6)},
-			},
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80), k8sFx.TCPPort(8000)).
+				WithAnnotation("service.beta.kubernetes.io/port_8000_health-probe_port", "port-tcp-80").
+				Build(),
+			expectedRules: tcp80And8000Rules(),
 			expectedProbes: map[bool][]*armnetwork.Probe{
 				consts.IPVersionIPv4: {
 					getTestProbe("Tcp", "/", ptr.To(int32(5)), ptr.To(int32(80)), ptr.To(int32(10080)), ptr.To(int32(2)), consts.IPVersionIPv4),
@@ -5644,19 +5894,13 @@ func TestReconcileLoadBalancerRuleCommon(t *testing.T) {
 		},
 		{
 			desc: "getExpectedLBRules should support customize health probe port in multi-port service",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				"service.beta.kubernetes.io/port_8000_health-probe_port": "80",
-			}, 80, 8000),
-			expectedRules: map[bool][]*armnetwork.LoadBalancingRule{
-				consts.IPVersionIPv4: {
-					getTestRule(false, 80, consts.IPVersionIPv4),
-					getTestRule(false, 8000, consts.IPVersionIPv4),
-				},
-				consts.IPVersionIPv6: {
-					getTestRule(false, 80, consts.IPVersionIPv6),
-					getTestRule(false, 8000, consts.IPVersionIPv6),
-				},
-			},
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80), k8sFx.TCPPort(8000)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(8000, consts.HealthProbeParamsPort), "80").
+				Build(),
+			expectedRules: tcp80And8000Rules(),
 			expectedProbes: map[bool][]*armnetwork.Probe{
 				consts.IPVersionIPv4: {
 					getTestProbe("Tcp", "/", ptr.To(int32(5)), ptr.To(int32(80)), ptr.To(int32(10080)), ptr.To(int32(2)), consts.IPVersionIPv4),
@@ -5670,25 +5914,40 @@ func TestReconcileLoadBalancerRuleCommon(t *testing.T) {
 		},
 		{
 			desc: "getExpectedLBRules should not generate probe rule when no health probe rule is specified.",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				"service.beta.kubernetes.io/port_8000_no_probe_rule": "true",
-			}, 80, 8000),
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80), k8sFx.TCPPort(8000)).
+				WithAnnotation(consts.BuildAnnotationKeyForPort(8000, consts.PortAnnotationNoHealthProbeRule), "true").
+				Build(),
 			expectedRules: map[bool][]*armnetwork.LoadBalancingRule{
 				consts.IPVersionIPv4: {
-					getTestRule(false, 80, consts.IPVersionIPv4),
-					func() *armnetwork.LoadBalancingRule {
-						rule := getTestRule(false, 8000, consts.IPVersionIPv4)
-						rule.Properties.Probe = nil
-						return rule
-					}(),
+					tcp80IPv4().Build(),
+					azureFx.LoadBalancingRule("atest1-TCP-8000").
+						WithProtocol(armnetwork.TransportProtocolTCP).
+						WithFrontendIPConfigID("frontendIPConfigID").
+						WithBackendAddressPoolID("backendPoolID").
+						WithLoadDistribution(armnetwork.LoadDistributionDefault).
+						WithFrontendPort(8000).
+						WithBackendPort(8000).
+						WithEnableFloatingIP(true).
+						WithDisableOutboundSnat(false).
+						WithIdleTimeoutInMinutes(4).
+						Build(),
 				},
 				consts.IPVersionIPv6: {
-					getTestRule(false, 80, consts.IPVersionIPv6),
-					func() *armnetwork.LoadBalancingRule {
-						rule := getTestRule(false, 8000, consts.IPVersionIPv6)
-						rule.Properties.Probe = nil
-						return rule
-					}(),
+					tcp80IPv6().Build(),
+					azureFx.LoadBalancingRule("atest1-TCP-8000-IPv6").
+						WithProtocol(armnetwork.TransportProtocolTCP).
+						WithFrontendIPConfigID("frontendIPConfigID-IPv6").
+						WithBackendAddressPoolID("backendPoolID-IPv6").
+						WithLoadDistribution(armnetwork.LoadDistributionDefault).
+						WithFrontendPort(8000).
+						WithBackendPort(8000).
+						WithEnableFloatingIP(true).
+						WithDisableOutboundSnat(false).
+						WithIdleTimeoutInMinutes(4).
+						Build(),
 				},
 			},
 			expectedProbes: map[bool][]*armnetwork.Probe{
@@ -5702,17 +5961,13 @@ func TestReconcileLoadBalancerRuleCommon(t *testing.T) {
 		},
 		{
 			desc: "getExpectedLBRules should not generate lb rule and health probe rule when no lb rule is specified.",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				"service.beta.kubernetes.io/port_8000_no_lb_rule": "true",
-			}, 80, 8000),
-			expectedRules: map[bool][]*armnetwork.LoadBalancingRule{
-				consts.IPVersionIPv4: {
-					getTestRule(false, 80, consts.IPVersionIPv4),
-				},
-				consts.IPVersionIPv6: {
-					getTestRule(false, 80, consts.IPVersionIPv6),
-				},
-			},
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80), k8sFx.TCPPort(8000)).
+				WithAnnotation(consts.BuildAnnotationKeyForPort(8000, consts.PortAnnotationNoLBRule), "true").
+				Build(),
+			expectedRules: tcp80RulesResetUnset(),
 			expectedProbes: map[bool][]*armnetwork.Probe{
 				consts.IPVersionIPv4: {
 					getTestProbe("Tcp", "/", ptr.To(int32(5)), ptr.To(int32(80)), ptr.To(int32(10080)), ptr.To(int32(2)), consts.IPVersionIPv4),
@@ -5724,19 +5979,13 @@ func TestReconcileLoadBalancerRuleCommon(t *testing.T) {
 		},
 		{
 			desc: "getExpectedLBRules should support customize health probe port ",
-			service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-				"service.beta.kubernetes.io/port_8000_health-probe_port": "5080",
-			}, 80, 8000),
-			expectedRules: map[bool][]*armnetwork.LoadBalancingRule{
-				consts.IPVersionIPv4: {
-					getTestRule(false, 80, consts.IPVersionIPv4),
-					getTestRule(false, 8000, consts.IPVersionIPv4),
-				},
-				consts.IPVersionIPv6: {
-					getTestRule(false, 80, consts.IPVersionIPv6),
-					getTestRule(false, 8000, consts.IPVersionIPv6),
-				},
-			},
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80), k8sFx.TCPPort(8000)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(8000, consts.HealthProbeParamsPort), "5080").
+				Build(),
+			expectedRules: tcp80And8000Rules(),
 			expectedProbes: map[bool][]*armnetwork.Probe{
 				consts.IPVersionIPv4: {
 					getTestProbe("Tcp", "/", ptr.To(int32(5)), ptr.To(int32(80)), ptr.To(int32(10080)), ptr.To(int32(2)), consts.IPVersionIPv4),
@@ -5748,165 +5997,101 @@ func TestReconcileLoadBalancerRuleCommon(t *testing.T) {
 				},
 			},
 		},
-	}
-	rulesDualStack := getDefaultTestRules(true)
-	for _, rules := range rulesDualStack {
-		for _, rule := range rules {
-			rule.Properties.IdleTimeoutInMinutes = to.Ptr(int32(5))
-		}
-	}
-	testCases = append(testCases, struct {
-		desc            string
-		service         v1.Service
-		loadBalancerSKU string
-		probeProtocol   string
-		probePath       string
-		expectedProbes  map[bool][]*armnetwork.Probe
-		expectedRules   map[bool][]*armnetwork.LoadBalancingRule
-		expectedErr     bool
-	}{
-		desc: "getExpectedLBRules should expected rules when timeout are added",
-		service: getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-			consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval): "10",
-			consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe):    "10",
-			consts.ServiceAnnotationLoadBalancerIdleTimeout:                                        "5",
-		}, 80),
-		loadBalancerSKU: "standard",
-		probeProtocol:   "Tcp",
-		expectedProbes:  getTestProbes("Tcp", "", ptr.To(int32(10)), ptr.To(int32(80)), ptr.To(int32(10080)), ptr.To(int32(10))),
-		expectedRules:   rulesDualStack,
-	})
-	rules1DualStack := map[bool][]*armnetwork.LoadBalancingRule{
-		consts.IPVersionIPv4: {
-			getTestRule(true, 80, consts.IPVersionIPv4),
-			getTestRule(true, 443, consts.IPVersionIPv4),
-			getTestRule(true, 421, consts.IPVersionIPv4),
+		{
+			desc: "getExpectedLBRules applies the annotated idle timeout to both families",
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval), "10").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe), "10").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerIdleTimeout, "5").
+				Build(),
+			loadBalancerSKU: "standard",
+			appProtocol:     "Tcp",
+			expectedProbes:  getTestProbes("Tcp", "", ptr.To(int32(10)), ptr.To(int32(80)), ptr.To(int32(10080)), ptr.To(int32(10))),
+			expectedRules: map[bool][]*armnetwork.LoadBalancingRule{
+				consts.IPVersionIPv4: {
+					tcp80IPv4().WithEnableTCPReset(true).WithIdleTimeoutInMinutes(5).Build(),
+				},
+				consts.IPVersionIPv6: {
+					tcp80IPv6().WithEnableTCPReset(true).WithIdleTimeoutInMinutes(5).Build(),
+				},
+			},
 		},
-		consts.IPVersionIPv6: {
-			getTestRule(true, 80, consts.IPVersionIPv6),
-			getTestRule(true, 443, consts.IPVersionIPv6),
-			getTestRule(true, 421, consts.IPVersionIPv6),
+		{
+			desc: "getExpectedLBRules ignores probe annotations and shares the health check port for local traffic",
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80), k8sFx.TCPPort(443), k8sFx.TCPPort(421)).
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerHealthProbeProtocol, "tcp").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath, "/broken/global/path").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval), "10").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol), "https").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath), "/broken/local/path").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe), "10").
+				WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal).
+				WithHealthCheckNodePort(34567).
+				Build(),
+			loadBalancerSKU: "standard",
+			appProtocol:     "Http",
+			expectedProbes:  getTestProbes("Http", "/healthz", ptr.To(int32(5)), ptr.To(int32(34567)), ptr.To(int32(34567)), ptr.To(int32(2))),
+			expectedRules:   localRules,
+		},
+		{
+			desc: "getExpectedLBRules uses the NodePort for local traffic with PLS proxy protocol",
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.ServiceAnnotationPLSCreation, "true").
+				WithAnnotation(consts.ServiceAnnotationPLSProxyProtocol, "true").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerHealthProbeProtocol, "tcp").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath, "/broken/global/path").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval), "7").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol), "https").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath), "/broken/local/path").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe), "15").
+				WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal).
+				WithHealthCheckNodePort(34567).
+				Build(),
+			loadBalancerSKU: "standard",
+			appProtocol:     "https",
+			expectedProbes:  getTestProbes("Https", "/broken/local/path", ptr.To(int32(7)), ptr.To(int32(80)), ptr.To(int32(10080)), ptr.To(int32(15))),
+			expectedRules:   tcp80RulesWithReset(),
+		},
+		{
+			desc: "getExpectedLBRules honors the annotated probe port for local traffic with PLS proxy protocol",
+			service: k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAnnotation(consts.ServiceAnnotationPLSCreation, "true").
+				WithAnnotation(consts.ServiceAnnotationPLSProxyProtocol, "true").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerHealthProbeProtocol, "tcp").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath, "/broken/global/path").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval), "7").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol), "https").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath), "/broken/local/path").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe), "15").
+				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsPort), "421").
+				WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal).
+				WithHealthCheckNodePort(34567).
+				Build(),
+			loadBalancerSKU: "standard",
+			appProtocol:     "https",
+			expectedProbes:  getTestProbes("Https", "/broken/local/path", ptr.To(int32(7)), ptr.To(int32(80)), ptr.To(int32(421)), ptr.To(int32(15))),
+			expectedRules:   tcp80RulesWithReset(),
 		},
 	}
-	for _, rule := range rules1DualStack[consts.IPVersionIPv4] {
-		rule.Properties.Probe.ID = to.Ptr("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/loadBalancers/lbname/probes/atest1-TCP-34567")
-	}
-	for _, rule := range rules1DualStack[consts.IPVersionIPv6] {
-		rule.Properties.Probe.ID = to.Ptr("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/loadBalancers/lbname/probes/atest1-TCP-34567-IPv6")
-	}
-
-	// When the service spec externalTrafficPolicy is Local all of these annotations should be ignored
-	svc := getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-		consts.ServiceAnnotationLoadBalancerHealthProbeProtocol:                                "tcp",
-		consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath:                             "/broken/global/path",
-		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval): "10",
-		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol):      "https",
-		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath):   "/broken/local/path",
-		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe):    "10",
-	}, 80, 443, 421)
-	svc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyTypeLocal
-	svc.Spec.HealthCheckNodePort = 34567
-	probes := getTestProbes("Http", "/healthz", ptr.To(int32(5)), ptr.To(int32(34567)), ptr.To(int32(34567)), ptr.To(int32(2)))
-	testCases = append(testCases, struct {
-		desc            string
-		service         v1.Service
-		loadBalancerSKU string
-		probeProtocol   string
-		probePath       string
-		expectedProbes  map[bool][]*armnetwork.Probe
-		expectedRules   map[bool][]*armnetwork.LoadBalancingRule
-		expectedErr     bool
-	}{
-		desc:            "getExpectedLBRules should expected rules when externalTrafficPolicy is local",
-		service:         svc,
-		loadBalancerSKU: "standard",
-		probeProtocol:   "Http",
-		expectedProbes:  probes,
-		expectedRules:   rules1DualStack,
-	})
-	rules1DualStack = map[bool][]*armnetwork.LoadBalancingRule{
-		consts.IPVersionIPv4: {
-			getTestRule(true, 80, consts.IPVersionIPv4),
-		},
-		consts.IPVersionIPv6: {
-			getTestRule(true, 80, consts.IPVersionIPv6),
-		},
-	}
-	// When the service spec externalTrafficPolicy is Local and azure-disable-service-health-port-probe is set, should return default
-	svc = getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-		consts.ServiceAnnotationPLSCreation:                                                    "true",
-		consts.ServiceAnnotationPLSProxyProtocol:                                               "true",
-		consts.ServiceAnnotationLoadBalancerHealthProbeProtocol:                                "tcp",
-		consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath:                             "/broken/global/path",
-		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval): "7",
-		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol):      "https",
-		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath):   "/broken/local/path",
-		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe):    "15",
-	}, 80)
-	svc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyTypeLocal
-	svc.Spec.HealthCheckNodePort = 34567
-	probes = getTestProbes("Https", "/broken/local/path", ptr.To(int32(7)), ptr.To(int32(80)), ptr.To(int32(10080)), ptr.To(int32(15)))
-	testCases = append(testCases, struct {
-		desc            string
-		service         v1.Service
-		loadBalancerSKU string
-		probeProtocol   string
-		probePath       string
-		expectedProbes  map[bool][]*armnetwork.Probe
-		expectedRules   map[bool][]*armnetwork.LoadBalancingRule
-		expectedErr     bool
-	}{
-		desc:            "getExpectedLBRules should return expected rules when externalTrafficPolicy is local and service.beta.kubernetes.io/azure-pls-proxy-protocol is enabled",
-		service:         svc,
-		loadBalancerSKU: "standard",
-		probeProtocol:   "https",
-		expectedProbes:  probes,
-		expectedRules:   rules1DualStack,
-	})
-	// ETP is local and port is specified in annotation
-	svc = getTestServiceDualStack("test1", v1.ProtocolTCP, map[string]string{
-		consts.ServiceAnnotationPLSCreation:                                                    "true",
-		consts.ServiceAnnotationPLSProxyProtocol:                                               "true",
-		consts.ServiceAnnotationLoadBalancerHealthProbeProtocol:                                "tcp",
-		consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath:                             "/broken/global/path",
-		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval): "7",
-		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol):      "https",
-		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath):   "/broken/local/path",
-		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe):    "15",
-		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsPort):          "421",
-	}, 80)
-	svc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyTypeLocal
-	svc.Spec.HealthCheckNodePort = 34567
-	probes = getTestProbes("Https", "/broken/local/path", ptr.To(int32(7)), ptr.To(int32(80)), ptr.To(int32(421)), ptr.To(int32(15)))
-	testCases = append(testCases, struct {
-		desc            string
-		service         v1.Service
-		loadBalancerSKU string
-		probeProtocol   string
-		probePath       string
-		expectedProbes  map[bool][]*armnetwork.Probe
-		expectedRules   map[bool][]*armnetwork.LoadBalancingRule
-		expectedErr     bool
-	}{
-		desc:            "getExpectedLBRules should return expected rules when externalTrafficPolicy is local and service.beta.kubernetes.io/azure-pls-proxy-protocol is enabled",
-		service:         svc,
-		loadBalancerSKU: "standard",
-		probeProtocol:   "https",
-		expectedProbes:  probes,
-		expectedRules:   rules1DualStack,
-	})
 	for _, test := range testCases {
 		t.Run(test.desc, func(t *testing.T) {
 			az := GetTestCloud(ctrl)
 			az.LoadBalancerSKU = test.loadBalancerSKU
 			service := test.service
-			firstPort := service.Spec.Ports[0]
-			probeProtocol := test.probeProtocol
-			if test.probeProtocol != "" {
-				service.Spec.Ports[0].AppProtocol = &probeProtocol
-			}
-			if test.probePath != "" {
-				service.Annotations[consts.BuildHealthProbeAnnotationKeyForPort(firstPort.Port, consts.HealthProbeParamsRequestPath)] = test.probePath
+			if test.appProtocol != "" {
+				service.Spec.Ports[0].AppProtocol = ptr.To(test.appProtocol)
 			}
 			v4Enabled, v6Enabled := getIPFamiliesEnabled(&service)
 			if v4Enabled {
@@ -5944,6 +6129,8 @@ func TestGetExpectedLBRulesSharedProbe(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	for _, tc := range []struct {
 		desc string
 	}{
@@ -5954,7 +6141,11 @@ func TestGetExpectedLBRulesSharedProbe(t *testing.T) {
 		t.Run(tc.desc, func(t *testing.T) {
 			az := GetTestCloud(ctrl)
 			az.ClusterServiceLoadBalancerHealthProbeMode = consts.ClusterServiceLoadBalancerHealthProbeModeShared
-			svc := getTestService("test1", v1.ProtocolTCP, nil, false, 80, 81)
+			svc := k8sFx.Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80), k8sFx.TCPPort(81)).
+				Build()
 
 			probe, lbrule, err := az.getExpectedLBRules(&svc, "frontendIPConfigID", "backendPoolID", "lbname", consts.IPVersionIPv4)
 			assert.NoError(t, err)
@@ -5965,144 +6156,6 @@ func TestGetExpectedLBRulesSharedProbe(t *testing.T) {
 			assert.Equal(t, "/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/loadBalancers/lbname/probes/cluster-service-shared-health-probe", *lbrule[1].Properties.Probe.ID)
 		})
 	}
-}
-
-// getDefaultTestRules returns dualstack rules.
-func getDefaultTestRules(enableTCPReset bool) map[bool][]*armnetwork.LoadBalancingRule {
-	return map[bool][]*armnetwork.LoadBalancingRule{
-		consts.IPVersionIPv4: {getTestRule(enableTCPReset, 80, consts.IPVersionIPv4)},
-		consts.IPVersionIPv6: {getTestRule(enableTCPReset, 80, consts.IPVersionIPv6)},
-	}
-}
-
-// getDefaultInternalIPv6Rules returns a rule for IPv6 single stack.
-func getDefaultInternalIPv6Rules(enableTCPReset bool) map[bool][]*armnetwork.LoadBalancingRule {
-	rule := getTestRule(enableTCPReset, 80, false)
-	rule.Properties.EnableFloatingIP = to.Ptr(false)
-	rule.Properties.BackendPort = to.Ptr(getBackendPort(*rule.Properties.FrontendPort))
-	rule.Properties.BackendAddressPool.ID = to.Ptr("backendPoolID-IPv6")
-	return map[bool][]*armnetwork.LoadBalancingRule{
-		true: {rule},
-	}
-}
-
-// getTCPResetTestRules returns rules with TCPReset always set.
-func getTCPResetTestRules(enableTCPReset bool) map[bool][]*armnetwork.LoadBalancingRule {
-	IPv4Rule := getTestRule(enableTCPReset, 80, consts.IPVersionIPv4)
-	IPv6Rule := getTestRule(enableTCPReset, 80, consts.IPVersionIPv6)
-	IPv4Rule.Properties.EnableTCPReset = to.Ptr(enableTCPReset)
-	IPv6Rule.Properties.EnableTCPReset = to.Ptr(enableTCPReset)
-	return map[bool][]*armnetwork.LoadBalancingRule{
-		consts.IPVersionIPv4: {IPv4Rule},
-		consts.IPVersionIPv6: {IPv6Rule},
-	}
-}
-
-// getTestRule returns a rule for dualStack.
-func getTestRule(enableTCPReset bool, port int32, isIPv6 bool) *armnetwork.LoadBalancingRule {
-	suffix := ""
-	if isIPv6 {
-		suffix = "-" + consts.IPVersionIPv6String
-	}
-	expectedRules := &armnetwork.LoadBalancingRule{
-		Name: ptr.To(fmt.Sprintf("atest1-TCP-%d", port) + suffix),
-		Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-			Protocol: ptr.To(armnetwork.TransportProtocolTCP),
-			FrontendIPConfiguration: &armnetwork.SubResource{
-				ID: ptr.To("frontendIPConfigID" + suffix),
-			},
-			BackendAddressPool: &armnetwork.SubResource{
-				ID: ptr.To("backendPoolID" + suffix),
-			},
-			LoadDistribution:     to.Ptr(armnetwork.LoadDistributionDefault),
-			FrontendPort:         ptr.To(port),
-			BackendPort:          ptr.To(port),
-			EnableFloatingIP:     ptr.To(true),
-			DisableOutboundSnat:  ptr.To(false),
-			IdleTimeoutInMinutes: ptr.To(int32(4)),
-			Probe: &armnetwork.SubResource{
-				ID: ptr.To("/subscriptions/subscription/resourceGroups/rg/providers/" +
-					fmt.Sprintf("Microsoft.Network/loadBalancers/lbname/probes/atest1-TCP-%d%s", port, suffix)),
-			},
-		},
-	}
-	if enableTCPReset {
-		expectedRules.Properties.EnableTCPReset = to.Ptr(true)
-	}
-	return expectedRules
-}
-
-func getHATestRules(_, hasProbe bool, protocol v1.Protocol, isIPv6, isInternal bool) []*armnetwork.LoadBalancingRule {
-	suffix := ""
-	enableFloatingIP := true
-	if isIPv6 {
-		suffix = "-" + consts.IPVersionIPv6String
-		if isInternal {
-			enableFloatingIP = false
-		}
-	}
-
-	expectedRules := []*armnetwork.LoadBalancingRule{
-		{
-			Name: ptr.To(fmt.Sprintf("atest1-%s-80%s", string(protocol), suffix)),
-			Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-				Protocol: to.Ptr(armnetwork.TransportProtocolAll),
-				FrontendIPConfiguration: &armnetwork.SubResource{
-					ID: ptr.To("frontendIPConfigID" + suffix),
-				},
-				BackendAddressPool: &armnetwork.SubResource{
-					ID: ptr.To("backendPoolID" + suffix),
-				},
-				LoadDistribution:     to.Ptr(armnetwork.LoadDistributionDefault),
-				FrontendPort:         ptr.To(int32(0)),
-				BackendPort:          ptr.To(int32(0)),
-				EnableFloatingIP:     ptr.To(enableFloatingIP),
-				DisableOutboundSnat:  ptr.To(false),
-				IdleTimeoutInMinutes: ptr.To(int32(4)),
-				EnableTCPReset:       ptr.To(true),
-			},
-		},
-	}
-	if hasProbe {
-		expectedRules[0].Properties.Probe = &armnetwork.SubResource{
-			ID: ptr.To(fmt.Sprintf("/subscriptions/subscription/resourceGroups/rg/providers/"+
-				"Microsoft.Network/loadBalancers/lbname/probes/atest1-%s-80%s", string(protocol), suffix)),
-		}
-	}
-	return expectedRules
-}
-
-func getFloatingIPTestRule(enableTCPReset, enableFloatingIP bool, port int32, isIPv6 bool) *armnetwork.LoadBalancingRule {
-	suffix := ""
-	if isIPv6 {
-		suffix = "-" + consts.IPVersionIPv6String
-	}
-	expectedRules := &armnetwork.LoadBalancingRule{
-		Name: ptr.To(fmt.Sprintf("atest1-TCP-%d%s", port, suffix)),
-		Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-			Protocol: ptr.To(armnetwork.TransportProtocolTCP),
-			FrontendIPConfiguration: &armnetwork.SubResource{
-				ID: ptr.To("frontendIPConfigID" + suffix),
-			},
-			BackendAddressPool: &armnetwork.SubResource{
-				ID: ptr.To("backendPoolID" + suffix),
-			},
-			LoadDistribution:     to.Ptr(armnetwork.LoadDistributionDefault),
-			FrontendPort:         ptr.To(port),
-			BackendPort:          ptr.To(getBackendPort(port)),
-			EnableFloatingIP:     ptr.To(enableFloatingIP),
-			DisableOutboundSnat:  ptr.To(false),
-			IdleTimeoutInMinutes: ptr.To(int32(4)),
-			Probe: &armnetwork.SubResource{
-				ID: ptr.To("/subscriptions/subscription/resourceGroups/rg/providers/" +
-					fmt.Sprintf("Microsoft.Network/loadBalancers/lbname/probes/atest1-TCP-%d%s", port, suffix)),
-			},
-		},
-	}
-	if enableTCPReset {
-		expectedRules.Properties.EnableTCPReset = to.Ptr(true)
-	}
-	return expectedRules
 }
 
 func getTestLoadBalancer(name, rgName, clusterName, identifier *string, service v1.Service, lbSKU string) *armnetwork.LoadBalancer {
@@ -6225,12 +6278,38 @@ func getTestLoadBalancerDualStack(name, rgName, clusterName, identifier *string,
 }
 
 func TestReconcileLoadBalancerCommon(t *testing.T) {
+	const (
+		ipv4           = "1.2.3.4"
+		externalIPv6   = "2603:1030::eef0"
+		internalIPv6   = "fd00::eef0"
+		tcp80Name      = "aservice1-TCP-80"
+		localProbeName = "aservice1-TCP-10081"
+	)
 
-	service1 := getTestServiceDualStack("service1", v1.ProtocolTCP, nil, 80)
-	basicLb1 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), service1, "Basic")
+	k8sFx := fixture.NewFixture().Kubernetes()
+	udp80 := v1.ServicePort{Name: "port-udp-80", Protocol: v1.ProtocolUDP, Port: 80, NodePort: getBackendPort(80)}
 
-	service2 := getTestServiceDualStack("test1", v1.ProtocolTCP, nil, 80)
-	basicLb2 := getTestLoadBalancerDualStack(ptr.To("lb1"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("bservice1"), service2, "Basic")
+	externalService := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service1").
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts(k8sFx.TCPPort(80)).
+		WithLoadBalancerIP(v1.IPv4Protocol, ipv4).
+		WithLoadBalancerIP(v1.IPv6Protocol, externalIPv6).
+		Build()
+	basicLb1 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), externalService, "Basic")
+
+	otherService := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("test1").
+		WithUID("test1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts(k8sFx.TCPPort(80)).
+		WithLoadBalancerIP(v1.IPv4Protocol, ipv4).
+		WithLoadBalancerIP(v1.IPv6Protocol, externalIPv6).
+		Build()
+	basicLb2 := getTestLoadBalancerDualStack(ptr.To("lb1"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("bservice1"), otherService, "Basic")
 	basicLb2.Name = to.Ptr("testCluster")
 	basicLb2.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{
 		{
@@ -6249,10 +6328,9 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 		},
 	}
 
-	service3 := getTestServiceDualStack("service1", v1.ProtocolTCP, nil, 80)
 	modifiedLbs := make([]*armnetwork.LoadBalancer, 2)
 	for i := range modifiedLbs {
-		modifiedLbs[i] = getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), service3, "Basic")
+		modifiedLbs[i] = getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), externalService, "Basic")
 		modifiedLbs[i].Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{
 			{
 				Name: ptr.To("aservice1"),
@@ -6285,36 +6363,32 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 		}
 		modifiedLbs[i].Properties.Probes = []*armnetwork.Probe{
 			{
-				Name: ptr.To(svcPrefix + string(service3.Spec.Ports[0].Protocol) +
-					"-" + strconv.Itoa(int(service3.Spec.Ports[0].Port))),
+				Name: ptr.To(tcp80Name),
 				Properties: &armnetwork.ProbePropertiesFormat{
 					Port: ptr.To(int32(10080)),
 				},
 			},
 			{
-				Name: ptr.To(svcPrefix + string(service3.Spec.Ports[0].Protocol) +
-					"-" + strconv.Itoa(int(service3.Spec.Ports[0].Port))),
+				Name: ptr.To(tcp80Name),
 				Properties: &armnetwork.ProbePropertiesFormat{
 					Port: ptr.To(int32(10081)),
 				},
 			},
 			{
-				Name: ptr.To(svcPrefix + string(service3.Spec.Ports[0].Protocol) +
-					"-" + strconv.Itoa(int(service3.Spec.Ports[0].Port)) + ipv6Suffix),
+				Name: ptr.To(tcp80Name + ipv6Suffix),
 				Properties: &armnetwork.ProbePropertiesFormat{
 					Port: ptr.To(int32(10080)),
 				},
 			},
 			{
-				Name: ptr.To(svcPrefix + string(service3.Spec.Ports[0].Protocol) +
-					"-" + strconv.Itoa(int(service3.Spec.Ports[0].Port)) + ipv6Suffix),
+				Name: ptr.To(tcp80Name + ipv6Suffix),
 				Properties: &armnetwork.ProbePropertiesFormat{
 					Port: ptr.To(int32(10081)),
 				},
 			},
 		}
 	}
-	expectedLb1 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), service3, "Basic")
+	expectedLb1 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), externalService, "Basic")
 	expectedLb1.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{
 		{
 			Name: ptr.To("aservice1"),
@@ -6346,8 +6420,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 		},
 	}
 
-	service4 := getTestServiceDualStack("service1", v1.ProtocolTCP, map[string]string{}, 80)
-	existingSLB := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), service4, "Standard")
+	existingSLB := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), externalService, "Standard")
 	existingSLB.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{
 		{
 			Name: ptr.To("aservice1"),
@@ -6380,36 +6453,32 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 	}
 	existingSLB.Properties.Probes = []*armnetwork.Probe{
 		{
-			Name: ptr.To(svcPrefix + string(service4.Spec.Ports[0].Protocol) +
-				"-" + strconv.Itoa(int(service4.Spec.Ports[0].Port))),
+			Name: ptr.To(tcp80Name),
 			Properties: &armnetwork.ProbePropertiesFormat{
 				Port: ptr.To(int32(10080)),
 			},
 		},
 		{
-			Name: ptr.To(svcPrefix + string(service4.Spec.Ports[0].Protocol) +
-				"-" + strconv.Itoa(int(service4.Spec.Ports[0].Port))),
+			Name: ptr.To(tcp80Name),
 			Properties: &armnetwork.ProbePropertiesFormat{
 				Port: ptr.To(int32(10081)),
 			},
 		},
 		{
-			Name: ptr.To(svcPrefix + string(service4.Spec.Ports[0].Protocol) +
-				"-" + strconv.Itoa(int(service4.Spec.Ports[0].Port)) + ipv6Suffix),
+			Name: ptr.To(tcp80Name + ipv6Suffix),
 			Properties: &armnetwork.ProbePropertiesFormat{
 				Port: ptr.To(int32(10080)),
 			},
 		},
 		{
-			Name: ptr.To(svcPrefix + string(service4.Spec.Ports[0].Protocol) +
-				"-" + strconv.Itoa(int(service4.Spec.Ports[0].Port)) + ipv6Suffix),
+			Name: ptr.To(tcp80Name + ipv6Suffix),
 			Properties: &armnetwork.ProbePropertiesFormat{
 				Port: ptr.To(int32(10081)),
 			},
 		},
 	}
 
-	expectedSLb := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), service4, "Standard")
+	expectedSLb := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), externalService, "Standard")
 	(expectedSLb.Properties.LoadBalancingRules)[0].Properties.DisableOutboundSnat = to.Ptr(true)
 	(expectedSLb.Properties.LoadBalancingRules)[0].Properties.EnableTCPReset = to.Ptr(true)
 	(expectedSLb.Properties.LoadBalancingRules)[0].Properties.IdleTimeoutInMinutes = to.Ptr(int32(4))
@@ -6447,8 +6516,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 		},
 	}
 
-	service5 := getTestServiceDualStack("service1", v1.ProtocolTCP, nil, 80)
-	slb5 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), service5, "Standard")
+	slb5 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), externalService, "Standard")
 	slb5.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{
 		{
 			Name: ptr.To("aservice1"),
@@ -6481,29 +6549,25 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 	}
 	slb5.Properties.Probes = []*armnetwork.Probe{
 		{
-			Name: ptr.To(svcPrefix + string(service4.Spec.Ports[0].Protocol) +
-				"-" + strconv.Itoa(int(service4.Spec.Ports[0].Port))),
+			Name: ptr.To(tcp80Name),
 			Properties: &armnetwork.ProbePropertiesFormat{
 				Port: ptr.To(int32(10080)),
 			},
 		},
 		{
-			Name: ptr.To(svcPrefix + string(service4.Spec.Ports[0].Protocol) +
-				"-" + strconv.Itoa(int(service4.Spec.Ports[0].Port))),
+			Name: ptr.To(tcp80Name),
 			Properties: &armnetwork.ProbePropertiesFormat{
 				Port: ptr.To(int32(10081)),
 			},
 		},
 		{
-			Name: ptr.To(svcPrefix + string(service4.Spec.Ports[0].Protocol) +
-				"-" + strconv.Itoa(int(service4.Spec.Ports[0].Port)) + ipv6Suffix),
+			Name: ptr.To(tcp80Name + ipv6Suffix),
 			Properties: &armnetwork.ProbePropertiesFormat{
 				Port: ptr.To(int32(10080)),
 			},
 		},
 		{
-			Name: ptr.To(svcPrefix + string(service4.Spec.Ports[0].Protocol) +
-				"-" + strconv.Itoa(int(service4.Spec.Ports[0].Port)) + ipv6Suffix),
+			Name: ptr.To(tcp80Name + ipv6Suffix),
 			Properties: &armnetwork.ProbePropertiesFormat{
 				Port: ptr.To(int32(10081)),
 			},
@@ -6514,7 +6578,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 	(slb5.Properties.LoadBalancingRules)[0].Properties.EnableTCPReset = to.Ptr(false)
 	(slb5.Properties.LoadBalancingRules)[1].Properties.EnableTCPReset = to.Ptr(false)
 
-	expectedSLb5 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), service5, "Standard")
+	expectedSLb5 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), externalService, "Standard")
 	(expectedSLb5.Properties.LoadBalancingRules)[0].Properties.DisableOutboundSnat = ptr.To(true)
 	(expectedSLb5.Properties.LoadBalancingRules)[0].Properties.IdleTimeoutInMinutes = ptr.To(int32(4))
 	(expectedSLb5.Properties.LoadBalancingRules)[1].Properties.DisableOutboundSnat = ptr.To(true)
@@ -6550,11 +6614,19 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 		},
 	}
 
-	service6 := getTestServiceDualStack("service1", v1.ProtocolUDP, nil, 80)
-	lb6 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), service6, "basic")
+	udpService := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service1").
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts(udp80).
+		WithLoadBalancerIP(v1.IPv4Protocol, ipv4).
+		WithLoadBalancerIP(v1.IPv6Protocol, externalIPv6).
+		Build()
+	lb6 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), udpService, "basic")
 	lb6.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{}
 	lb6.Properties.Probes = []*armnetwork.Probe{}
-	expectedLB6 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), service6, "basic")
+	expectedLB6 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), udpService, "basic")
 	expectedLB6.Properties.Probes = []*armnetwork.Probe{}
 	(expectedLB6.Properties.LoadBalancingRules)[0].Properties.Probe = nil
 	(expectedLB6.Properties.LoadBalancingRules)[0].Properties.EnableTCPReset = nil
@@ -6577,13 +6649,21 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 		},
 	}
 
-	service7 := getTestServiceDualStack("service1", v1.ProtocolUDP, nil, 80)
-	service7.Spec.HealthCheckNodePort = 10081
-	service7.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyTypeLocal
-	lb7 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), service7, "basic")
+	localUDPService := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service1").
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts(udp80).
+		WithHealthCheckNodePort(10081).
+		WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal).
+		WithLoadBalancerIP(v1.IPv4Protocol, ipv4).
+		WithLoadBalancerIP(v1.IPv6Protocol, externalIPv6).
+		Build()
+	lb7 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), localUDPService, "basic")
 	lb7.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{}
 	lb7.Properties.Probes = []*armnetwork.Probe{}
-	expectedLB7 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), service7, "basic")
+	expectedLB7 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), localUDPService, "basic")
 	(expectedLB7.Properties.LoadBalancingRules)[0].Properties.Probe = &armnetwork.SubResource{
 		ID: ptr.To("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/loadBalancers/testCluster/probes/aservice1-TCP-10081"),
 	}
@@ -6612,8 +6692,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 	}
 	expectedLB7.Properties.Probes = []*armnetwork.Probe{
 		{
-			Name: ptr.To(svcPrefix + string(v1.ProtocolTCP) +
-				"-" + strconv.Itoa(int(service7.Spec.HealthCheckNodePort))),
+			Name: ptr.To(localProbeName),
 			Properties: &armnetwork.ProbePropertiesFormat{
 				Port:              ptr.To(int32(10081)),
 				RequestPath:       ptr.To("/healthz"),
@@ -6623,8 +6702,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 			},
 		},
 		{
-			Name: ptr.To(svcPrefix + string(v1.ProtocolTCP) +
-				"-" + strconv.Itoa(int(service7.Spec.HealthCheckNodePort)) + ipv6Suffix),
+			Name: ptr.To(localProbeName + ipv6Suffix),
 			Properties: &armnetwork.ProbePropertiesFormat{
 				Port:              ptr.To(int32(10081)),
 				RequestPath:       ptr.To("/healthz"),
@@ -6635,11 +6713,10 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 		},
 	}
 
-	service8 := getTestServiceDualStack("service1", v1.ProtocolTCP, nil, 80)
-	lb8 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("anotherRG"), ptr.To("testCluster"), ptr.To("aservice1"), service8, "Standard")
+	lb8 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("anotherRG"), ptr.To("testCluster"), ptr.To("aservice1"), externalService, "Standard")
 	lb8.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{}
 	lb8.Properties.Probes = []*armnetwork.Probe{}
-	expectedLB8 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("anotherRG"), ptr.To("testCluster"), ptr.To("aservice1"), service8, "Standard")
+	expectedLB8 := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("anotherRG"), ptr.To("testCluster"), ptr.To("aservice1"), externalService, "Standard")
 	(expectedLB8.Properties.LoadBalancingRules)[0].Properties.DisableOutboundSnat = ptr.To(false)
 	(expectedLB8.Properties.LoadBalancingRules)[1].Properties.DisableOutboundSnat = ptr.To(false)
 	expectedLB8.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{
@@ -6660,8 +6737,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 	}
 	expectedLB8.Properties.Probes = []*armnetwork.Probe{
 		{
-			Name: ptr.To(svcPrefix + string(service8.Spec.Ports[0].Protocol) +
-				"-" + strconv.Itoa(int(service7.Spec.Ports[0].Port))),
+			Name: ptr.To(tcp80Name),
 			Properties: &armnetwork.ProbePropertiesFormat{
 				Port:              ptr.To(int32(10080)),
 				Protocol:          to.Ptr(armnetwork.ProbeProtocolTCP),
@@ -6670,8 +6746,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 			},
 		},
 		{
-			Name: ptr.To(svcPrefix + string(service8.Spec.Ports[0].Protocol) +
-				"-" + strconv.Itoa(int(service7.Spec.Ports[0].Port)) + ipv6Suffix),
+			Name: ptr.To(tcp80Name + ipv6Suffix),
 			Properties: &armnetwork.ProbePropertiesFormat{
 				Port:              ptr.To(int32(10080)),
 				Protocol:          to.Ptr(armnetwork.ProbeProtocolTCP),
@@ -6692,10 +6767,10 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 			}
 			fipConfig.Zones = []*string{ptr.To("1"), ptr.To("2"), ptr.To("3")}
 			if strings.HasSuffix(ptr.Deref(fipConfig.Name, ""), ipv6Suffix) {
-				fipConfig.Properties.PrivateIPAddress = ptr.To("fd00::eef0")
+				fipConfig.Properties.PrivateIPAddress = ptr.To(internalIPv6)
 				fipConfig.Properties.PrivateIPAddressVersion = to.Ptr(armnetwork.IPVersionIPv6)
 			} else {
-				fipConfig.Properties.PrivateIPAddress = ptr.To("1.2.3.4")
+				fipConfig.Properties.PrivateIPAddress = ptr.To(ipv4)
 			}
 		}
 		if len(lb.Properties.LoadBalancingRules) >= 2 {
@@ -6704,8 +6779,16 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 		}
 	}
 
-	externalService := getTestServiceDualStack("service1", v1.ProtocolTCP, nil, 80)
-	internalService := getInternalTestServiceDualStack("service1", 80)
+	internalService := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service1").
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts(k8sFx.TCPPort(80)).
+		WithInternalEnabled().
+		WithLoadBalancerIP(v1.IPv4Protocol, ipv4).
+		WithLoadBalancerIP(v1.IPv6Protocol, internalIPv6).
+		Build()
 
 	// External LB with no frontend configs.
 	externalLBEmptyFrontend := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), externalService, "Standard")
@@ -6824,7 +6907,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 			desc: "reconcileLoadBalancer shall return the lb deeply equal to the existingLB if there's no " +
 				"modification needed when wantLb == true",
 			loadBalancerSKU: "basic",
-			service:         service1,
+			service:         externalService,
 			existingLB:      basicLb1,
 			wantLb:          true,
 			expectedLB:      basicLb1,
@@ -6834,7 +6917,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 			desc: "reconcileLoadBalancer shall return the lb deeply equal to the existingLB if there's no " +
 				"modification needed when wantLb == false",
 			loadBalancerSKU: "basic",
-			service:         service2,
+			service:         otherService,
 			existingLB:      basicLb2,
 			wantLb:          false,
 			expectedLB:      basicLb2,
@@ -6843,7 +6926,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 		{
 			desc:            "reconcileLoadBalancer shall remove and reconstruct the corresponding field of lb",
 			loadBalancerSKU: "basic",
-			service:         service3,
+			service:         externalService,
 			existingLB:      modifiedLbs[0],
 			wantLb:          true,
 			expectedLB:      expectedLb1,
@@ -6853,7 +6936,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 		{
 			desc:            "reconcileLoadBalancer shall not raise an error",
 			loadBalancerSKU: "basic",
-			service:         service3,
+			service:         externalService,
 			existingLB:      modifiedLbs[1],
 			preConfigLBType: "external",
 			wantLb:          true,
@@ -6864,7 +6947,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 		{
 			desc:                "reconcileLoadBalancer shall remove and reconstruct the corresponding field of lb and set enableTcpReset to true in lbRule",
 			loadBalancerSKU:     "standard",
-			service:             service4,
+			service:             externalService,
 			disableOutboundSnat: ptr.To(true),
 			existingLB:          existingSLB,
 			wantLb:              true,
@@ -6875,7 +6958,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 		{
 			desc:                "reconcileLoadBalancer shall remove and reconstruct the corresponding field of lb and set enableTcpReset (false => true) in lbRule",
 			loadBalancerSKU:     "standard",
-			service:             service5,
+			service:             externalService,
 			disableOutboundSnat: ptr.To(true),
 			existingLB:          slb5,
 			wantLb:              true,
@@ -6886,7 +6969,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 		{
 			desc:                  "reconcileLoadBalancer shall reconcile UDP services",
 			loadBalancerSKU:       "basic",
-			service:               service6,
+			service:               udpService,
 			existingLB:            lb6,
 			wantLb:                true,
 			expectedLB:            expectedLB6,
@@ -6897,7 +6980,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 		{
 			desc:                  "reconcileLoadBalancer shall reconcile probes for local traffic policy UDP services",
 			loadBalancerSKU:       "basic",
-			service:               service7,
+			service:               localUDPService,
 			existingLB:            lb7,
 			wantLb:                true,
 			expectedLB:            expectedLB7,
@@ -6909,7 +6992,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 			desc:                      "reconcileLoadBalancer in other resource group",
 			loadBalancerSKU:           "standard",
 			loadBalancerResourceGroup: "anotherRG",
-			service:                   service8,
+			service:                   externalService,
 			existingLB:                lb8,
 			wantLb:                    true,
 			expectedLB:                expectedLB8,
@@ -6920,7 +7003,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 		{
 			desc:            "reconcileLoadBalancer should refresh the LB after reconciling backend pools if needed",
 			loadBalancerSKU: "basic",
-			service:         service1,
+			service:         externalService,
 			existingLB:      basicLb1,
 			wantLb:          true,
 			shouldRefreshLBAfterReconcileBackendPools: true,
@@ -6929,7 +7012,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 		},
 		{
 			desc:       "reconcileLoadBalancer should return the error if failed to get the LB after reconcileBackendPools",
-			service:    service1,
+			service:    externalService,
 			existingLB: basicLb1,
 			wantLb:     true,
 			shouldRefreshLBAfterReconcileBackendPools: true,
@@ -7039,18 +7122,16 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 			clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 3, 3)
 			setMockEnvDualStack(az, expectedInterfaces, expectedVirtualMachines, 1)
 
-			service := test.service
-			setServiceLoadBalancerIP(&service, "1.2.3.4")
-			serviceIPv6 := "2603:1030::eef0"
-			if consts.IsK8sServiceUsingInternalLoadBalancer(&service) {
-				serviceIPv6 = "fd00::eef0"
+			service := test.service.DeepCopy()
+			serviceIPv6 := externalIPv6
+			if consts.IsK8sServiceUsingInternalLoadBalancer(service) {
+				serviceIPv6 = internalIPv6
 			}
-			setServiceLoadBalancerIP(&service, serviceIPv6)
 
 			_, err := az.NetworkClientFactory.GetPublicIPAddressClient().CreateOrUpdate(context.TODO(), "rg", "pipName", armnetwork.PublicIPAddress{
 				Name: ptr.To("pipName"),
 				Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-					IPAddress:              ptr.To("1.2.3.4"),
+					IPAddress:              ptr.To(ipv4),
 					PublicIPAddressVersion: to.Ptr(armnetwork.IPVersionIPv4),
 				},
 			})
@@ -7091,7 +7172,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 			mockPLSRepo := az.plsRepo.(*privatelinkservice.MockRepository)
 			mockPLSRepo.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&armnetwork.PrivateLinkService{ID: to.Ptr(consts.PrivateLinkServiceNotExistID)}, nil).AnyTimes()
 
-			if consts.IsK8sServiceUsingInternalLoadBalancer(&service) {
+			if consts.IsK8sServiceUsingInternalLoadBalancer(service) {
 				mockSubnetRepo := az.subnetRepo.(*subnet.MockRepository)
 				mockSubnetRepo.EXPECT().Get(gomock.Any(), "rg", "vnet", "subnet").Return(&armnetwork.Subnet{
 					ID:   ptr.To("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/subnet"),
@@ -7100,7 +7181,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 			}
 
 			// Populate PIP cache before reconciliation to test cache invalidation.
-			pipResourceGroup := az.getPublicIPAddressResourceGroup(&service)
+			pipResourceGroup := az.getPublicIPAddressResourceGroup(service)
 			pips, _ := az.listPIP(context.TODO(), pipResourceGroup, cache.CacheReadTypeDefault)
 			store := az.pipCache.GetStore()
 			pipCacheEntryBefore, pipCacheExistsBefore, _ := store.GetByKey(pipResourceGroup)
@@ -7119,7 +7200,7 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 				assert.True(t, exists, "Cache should contain PIP %s", pipName)
 			}
 
-			lb, _, rerr := az.reconcileLoadBalancer(context.TODO(), "testCluster", &service, clusterResources.nodes, test.wantLb)
+			lb, _, rerr := az.reconcileLoadBalancer(context.TODO(), "testCluster", service, clusterResources.nodes, test.wantLb)
 			if test.expectedError != nil {
 				assert.EqualError(t, rerr, test.expectedError.Error())
 			} else {
@@ -7149,76 +7230,266 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 	}
 }
 
+func TestReconcileLoadBalancerLocalToClusterMultiSLB(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
+
+	for _, tc := range []struct {
+		name          string
+		poolDeleteErr error
+	}{
+		{name: "deletes local backend pools and switches load-balancing rules to shared backend pools"},
+		{name: "stops reconciliation when local backend pool deletion fails", poolDeleteErr: errors.New("backend pool deletion failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			az := GetTestCloud(ctrl)
+			az.LoadBalancerSKU = consts.LoadBalancerSKUStandard
+			az.MultipleStandardLoadBalancerConfigurations = []config.MultipleStandardLoadBalancerConfiguration{
+				{Name: "testCluster"},
+				{Name: "lb2"},
+			}
+			az.multipleStandardLoadBalancerConfigurationsSynced = true
+
+			svc := k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service1").
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyCluster).
+				Build()
+			localPoolNames := []string{"default-service1", "default-service1-IPv6"}
+			previousLocalLB := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), svc, "Standard")
+			lbAfterLocalPoolDeletion := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), svc, "Standard")
+			expectedClusterLB := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), svc, "Standard")
+			// Keep Local pool references in the post-deletion rules so the final LB
+			// update must switch them to shared pools.
+			for poolIndex, poolName := range localPoolNames {
+				poolID := az.getBackendPoolID("testCluster", poolName)
+				previousLocalLB.Properties.BackendAddressPools = append(previousLocalLB.Properties.BackendAddressPools, &armnetwork.BackendAddressPool{
+					Name: ptr.To(poolName), ID: ptr.To(poolID),
+				})
+				previousLocalLB.Properties.LoadBalancingRules[poolIndex].Properties.BackendAddressPool.ID = ptr.To(poolID)
+				lbAfterLocalPoolDeletion.Properties.LoadBalancingRules[poolIndex].Properties.BackendAddressPool.ID = ptr.To(poolID)
+			}
+			// Other Services' pools must survive on both this LB and the second managed LB.
+			for _, lb := range []*armnetwork.LoadBalancer{previousLocalLB, lbAfterLocalPoolDeletion, expectedClusterLB} {
+				lb.Properties.BackendAddressPools = append(lb.Properties.BackendAddressPools, &armnetwork.BackendAddressPool{Name: ptr.To("default-other-service")})
+			}
+
+			otherSvc := k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("other-service").
+				WithUID("other-service").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal).
+				Build()
+			otherLB := getTestLoadBalancer(ptr.To("lb2"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aother-service"), otherSvc, "Standard")
+			expectedOtherLB := getTestLoadBalancer(ptr.To("lb2"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aother-service"), otherSvc, "Standard")
+			otherPoolID := az.getBackendPoolID("lb2", "default-other-service")
+			for _, lb := range []*armnetwork.LoadBalancer{otherLB, expectedOtherLB} {
+				frontend := lb.Properties.FrontendIPConfigurations[0]
+				frontend.Properties.PublicIPAddress.ID = ptr.To("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/other-service-pip")
+				lb.Properties.BackendAddressPools = append(lb.Properties.BackendAddressPools, &armnetwork.BackendAddressPool{
+					Name: ptr.To("default-other-service"), ID: ptr.To(otherPoolID),
+				})
+				rule := lb.Properties.LoadBalancingRules[0]
+				rule.Properties.FrontendIPConfiguration.ID = frontend.ID
+				rule.Properties.BackendAddressPool.ID = ptr.To(otherPoolID)
+				rule.Properties.Probe.ID = ptr.To("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/loadBalancers/lb2/probes/aother-service-TCP-80")
+			}
+
+			lbClient := az.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
+			poolClient := az.NetworkClientFactory.GetBackendAddressPoolClient().(*mock_backendaddresspoolclient.MockInterface)
+			lbClient.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.LoadBalancer{otherLB, previousLocalLB}, nil).Times(1)
+			poolClient.EXPECT().Delete(gomock.Any(), "rg", "testCluster", localPoolNames[0]).Return(tc.poolDeleteErr).Times(1)
+			if tc.poolDeleteErr == nil {
+				poolClient.EXPECT().Delete(gomock.Any(), "rg", "testCluster", localPoolNames[1]).Return(nil).Times(1)
+				lbClient.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.LoadBalancer{otherLB, lbAfterLocalPoolDeletion}, nil).Times(1)
+				lbClient.EXPECT().Get(gomock.Any(), "rg", "testCluster", gomock.Any()).Return(lbAfterLocalPoolDeletion, nil).AnyTimes()
+				lbClient.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "testCluster", *expectedClusterLB).Return(nil, nil).Times(1)
+
+				backendPool := az.LoadBalancerBackendPool.(*MockBackendPool)
+				backendPool.EXPECT().ReconcileBackendPools(gomock.Any(), "testCluster", gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, _ string, _ *v1.Service, lb *armnetwork.LoadBalancer) (bool, bool, *armnetwork.LoadBalancer, error) {
+						return false, false, lb, nil
+					},
+				).Times(1)
+				for _, pool := range expectedClusterLB.Properties.BackendAddressPools[:2] {
+					backendPool.EXPECT().EnsureHostsInPool(gomock.Any(), &svc, gomock.Any(), gomock.Any(), gomock.Any(), "testCluster", "testCluster", pool).Return(nil).Times(1)
+				}
+				backendPool.EXPECT().EnsureHostsInPool(gomock.Any(), &svc, gomock.Any(), gomock.Any(), gomock.Any(), "testCluster", "lb2", expectedOtherLB.Properties.BackendAddressPools[0]).Return(nil).Times(1)
+				az.plsRepo.(*privatelinkservice.MockRepository).EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(
+					&armnetwork.PrivateLinkService{ID: ptr.To(consts.PrivateLinkServiceNotExistID)}, nil,
+				).AnyTimes()
+			}
+
+			clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 3, 3)
+			setMockEnvDualStack(az, expectedInterfaces, expectedVirtualMachines, 1)
+
+			lb, needRetry, err := az.reconcileLoadBalancer(context.Background(), "testCluster", &svc, clusterResources.nodes, true)
+
+			assert.ErrorIs(t, err, tc.poolDeleteErr)
+			assert.False(t, needRetry)
+			assert.Equal(t, expectedOtherLB, otherLB)
+			if tc.poolDeleteErr != nil {
+				assert.Nil(t, lb)
+			} else {
+				assert.Equal(t, expectedClusterLB, lb)
+			}
+		})
+	}
+}
+
+func TestEnsureLoadBalancerLocalToClusterCancelsBackendPoolUpdates(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
+
+	for _, tc := range []struct {
+		name   string
+		parked bool
+	}{
+		{name: "removes queued retries when switching from Local to Cluster"},
+		{name: "removes parked retries when switching from Local to Cluster", parked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			az, recorder, _, svcStore := setupRetryTest(t, 3, "service1", "service2")
+			az.LoadBalancerSKU = consts.LoadBalancerSKUStandard
+			az.MultipleStandardLoadBalancerConfigurations = []config.MultipleStandardLoadBalancerConfiguration{{Name: testClusterName}}
+			az.multipleStandardLoadBalancerConfigurationsSynced = true
+			// The Service now requests Cluster policy, while the map and queue still
+			// represent the previous Local state.
+			svc := k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service1").
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyCluster).
+				Build()
+			if err := svcStore.Update(&svc); err != nil {
+				t.Fatal(err)
+			}
+			svcName := getServiceName(&svc)
+			az.localServiceNameToServiceInfoMap.Store(svcName, newServiceInfo(consts.IPVersionIPv4String, testClusterName))
+
+			clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
+			setMockEnv(az, expectedInterfaces, expectedVirtualMachines, 1)
+			lb := getTestLoadBalancer(ptr.To(testClusterName), ptr.To(az.ResourceGroup), ptr.To(testClusterName), ptr.To("aservice1"), svc, consts.LoadBalancerSKUStandard)
+			lbClient := az.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
+			lbClient.EXPECT().List(gomock.Any(), az.ResourceGroup).Return([]*armnetwork.LoadBalancer{lb}, nil).AnyTimes()
+			lbClient.EXPECT().Get(gomock.Any(), az.ResourceGroup, testClusterName, gomock.Any()).Return(lb, nil).AnyTimes()
+			lbClient.EXPECT().CreateOrUpdate(gomock.Any(), az.ResourceGroup, testClusterName, gomock.Any()).Return(nil, nil).AnyTimes()
+			backendPool := az.LoadBalancerBackendPool.(*MockBackendPool)
+			backendPool.EXPECT().ReconcileBackendPools(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, _ string, _ *v1.Service, lb *armnetwork.LoadBalancer) (bool, bool, *armnetwork.LoadBalancer, error) {
+					return false, false, lb, nil
+				},
+			).AnyTimes()
+			backendPool.EXPECT().EnsureHostsInPool(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			backendPool.EXPECT().GetBackendPrivateIPs(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+			az.plsRepo.(*privatelinkservice.MockRepository).EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(
+				&armnetwork.PrivateLinkService{ID: ptr.To(consts.PrivateLinkServiceNotExistID)}, nil,
+			).AnyTimes()
+
+			updater := newLoadBalancerBackendPoolUpdater(az, time.Hour)
+			az.backendPoolUpdater = updater
+			operations := []*loadBalancerBackendPoolUpdateOperation{
+				getAddIPsToBackendPoolOperation(svcName, svc.UID, testClusterName, "default-service1", []string{"10.0.0.1"}),
+				getRemoveIPsFromBackendPoolOperation(svcName, svc.UID, testClusterName, "default-service1", []string{"10.0.0.2"}),
+			}
+			for _, operation := range operations {
+				operation.retryAttempts = 1
+				if tc.parked {
+					operation.nextEligibleAt = time.Now().Add(time.Hour)
+				}
+				updater.addOperation(operation)
+			}
+			otherOperation := getAddIPsToBackendPoolOperation("default/service2", "service2", testClusterName, "default-service2", []string{"10.0.0.3"})
+			otherOperation.nextEligibleAt = time.Now().Add(time.Hour)
+			az.localServiceNameToServiceInfoMap.Store("default/service2", newServiceInfo(consts.IPVersionIPv4String, testClusterName))
+			updater.addOperation(otherOperation)
+
+			status, err := az.EnsureLoadBalancer(context.Background(), testClusterName, &svc, clusterResources.nodes)
+			if !assert.NoError(t, err) || !assert.NotNil(t, status) {
+				return
+			}
+
+			_, found := az.getLocalServiceInfo(svcName)
+			assert.False(t, found)
+			remainingOperations := updater.drainOperations()
+			assert.Equal(t, []batchOperation{otherOperation}, remainingOperations)
+			updater.requeueOperations(remainingOperations)
+
+			// Reconcile the same Service as Local again before any updater tick.
+			// This checks that the Cluster reconciliation canceled its retries without
+			// relying on a tick in Cluster mode to drop them.
+			svc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
+			if err := svcStore.Update(&svc); err != nil {
+				t.Fatal(err)
+			}
+			az.nodePrivateIPs = map[string]*utilsets.IgnoreCaseSet{"vm-0": utilsets.NewString("10.0.0.2")}
+			az.endpointSlicesCache.Store("default/eps1", getTestEndpointSlice("eps1", svc.Namespace, svc.Name, "vm-0"))
+			// Backend-pool reconciliation is mocked, so supply the rebuilt Local pool.
+			localPool := getTestBackendAddressPoolWithIPs(testClusterName, "default-service1", []string{"10.0.0.2"})
+			lb.Properties.BackendAddressPools = append(lb.Properties.BackendAddressPools, localPool)
+			if err := az.lbCache.Delete(testClusterName); err != nil {
+				t.Fatal(err)
+			}
+			status, err = az.EnsureLoadBalancer(context.Background(), testClusterName, &svc, clusterResources.nodes)
+			if !assert.NoError(t, err) || !assert.NotNil(t, status) {
+				return
+			}
+			_, found = az.getLocalServiceInfo(svcName)
+			assert.True(t, found)
+
+			updater.process(context.Background())
+			assert.Equal(t, 1, updater.countOperations())
+			for _, operation := range operations {
+				operation.nextEligibleAt = time.Now().Add(-time.Second)
+			}
+			updater.process(context.Background())
+
+			assert.Equal(t, []batchOperation{otherOperation}, updater.drainOperations())
+			assert.Empty(t, drainEvents(recorder))
+		})
+	}
+}
+
 func TestGetServiceLoadBalancerStatus(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	fx := fixture.NewFixture()
+	azureFx := fx.Azure()
+	k8sFx := fx.Kubernetes()
+
 	az := GetTestCloud(ctrl)
-	// service has the same IP family as internalService.
-	service := getTestService("service1", v1.ProtocolTCP, nil, false, 80)
-	internalService := getInternalTestService("service1", 80)
+	service := k8sFx.Service().WithUID("service1").WithIPFamilies(v1.IPv4Protocol).Build()
+	internalService := k8sFx.Service().WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol).
+		WithInternalEnabled().
+		Build()
 	v4Enabled, v6Enabled := getIPFamiliesEnabled(&service)
 
 	setMockPublicIPs(az, 1, v4Enabled, v6Enabled)
 
-	lb1 := getTestLoadBalancer(ptr.To("lb1"), ptr.To("rg"), ptr.To("testCluster"),
-		ptr.To("aservice1"), internalService, "Basic")
-	lb1.Properties.FrontendIPConfigurations = nil
-	lb2 := getTestLoadBalancer(ptr.To("lb2"), ptr.To("rg"), ptr.To("testCluster"),
-		ptr.To("aservice1"), internalService, "Basic")
-	lb2.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{
-		{
-			Name: ptr.To("aservice1"),
-			Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-				PublicIPAddress:  &armnetwork.PublicIPAddress{ID: ptr.To("testCluster-aservice1")},
-				PrivateIPAddress: ptr.To("private"),
-			},
-		},
-	}
-	lb3 := getTestLoadBalancer(ptr.To("lb3"), ptr.To("rg"), ptr.To("testCluster"),
-		ptr.To("test1"), internalService, "Basic")
-	lb3.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{
-		{
-			Name: ptr.To("bservice1"),
-			Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-				PublicIPAddress:  &armnetwork.PublicIPAddress{ID: ptr.To("testCluster-bservice1")},
-				PrivateIPAddress: ptr.To("private"),
-			},
-		},
-	}
-	lb4 := getTestLoadBalancer(ptr.To("lb4"), ptr.To("rg"), ptr.To("testCluster"),
-		ptr.To("aservice1"), service, "Basic")
-	lb4.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{
-		{
-			Name: ptr.To("aservice1"),
-			Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-				PublicIPAddress:  &armnetwork.PublicIPAddress{ID: nil},
-				PrivateIPAddress: ptr.To("private"),
-			},
-		},
-	}
-	lb5 := getTestLoadBalancer(ptr.To("lb5"), ptr.To("rg"), ptr.To("testCluster"),
-		ptr.To("aservice1"), service, "Basic")
-	lb5.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{
-		{
-			Name: ptr.To("aservice1"),
-			Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-				PublicIPAddress:  nil,
-				PrivateIPAddress: ptr.To("private"),
-			},
-		},
-	}
-	lb6 := getTestLoadBalancer(ptr.To("lb6"), ptr.To("rg"), ptr.To("testCluster"),
-		ptr.To("aservice1"), service, "Basic")
-	lb6.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{
-		{
-			Name: ptr.To("aservice1"),
-			Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-				PublicIPAddress:  &armnetwork.PublicIPAddress{ID: ptr.To("illegal/id/")},
-				PrivateIPAddress: ptr.To("private"),
-			},
-		},
-	}
+	lb1 := azureFx.LoadBalancer().WithName("lb1").Build()
+	lb2 := azureFx.LoadBalancer().WithName("lb2").
+		WithFrontends(azureFx.FrontendIPConfig("aservice1").WithPublicIPID("testCluster-aservice1").WithPrivateIP("private").Build()).
+		Build()
+	lb3 := azureFx.LoadBalancer().WithName("lb3").
+		WithFrontends(azureFx.FrontendIPConfig("bservice1").WithPublicIPID("testCluster-bservice1").WithPrivateIP("private").Build()).
+		Build()
+	lb4 := azureFx.LoadBalancer().WithName("lb4").
+		WithFrontends(azureFx.FrontendIPConfig("aservice1").WithPublicIP(&armnetwork.PublicIPAddress{ID: nil}).WithPrivateIP("private").Build()).
+		Build()
+	lb5 := azureFx.LoadBalancer().WithName("lb5").
+		WithFrontends(azureFx.FrontendIPConfig("aservice1").WithPrivateIP("private").Build()).
+		Build()
+	lb6 := azureFx.LoadBalancer().WithName("lb6").
+		WithFrontends(azureFx.FrontendIPConfig("aservice1").WithPublicIPID("illegal/id/").WithPrivateIP("private").Build()).
+		Build()
 
 	testCases := []struct {
 		desc           string
@@ -7287,6 +7558,8 @@ func TestGetServiceLoadBalancerStatus(t *testing.T) {
 }
 
 func TestEnsureLoadBalancerAllowsNonConflictingAdditionalPublicIP(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	const additionalIP = "203.0.113.10"
 
 	ctrl := gomock.NewController(t)
@@ -7299,9 +7572,14 @@ func TestEnsureLoadBalancerAllowsNonConflictingAdditionalPublicIP(t *testing.T) 
 	mockLBBackendPool.EXPECT().GetBackendPrivateIPs(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
 
 	clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
-	service := getTestService("service1", v1.ProtocolTCP, map[string]string{
-		consts.ServiceAnnotationAdditionalPublicIPs: additionalIP,
-	}, false, 80)
+	service := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service1").
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol).
+		WithPorts(k8sFx.TCPPort(80)).
+		WithAdditionalPublicIPs(additionalIP).
+		Build()
 	setMockEnv(az, expectedInterfaces, expectedVirtualMachines, 1)
 	securityGroupClient := mock_securitygroupclient.NewMockInterface(ctrl)
 	var err error
@@ -7351,6 +7629,8 @@ func TestEnsureLoadBalancerAllowsNonConflictingAdditionalPublicIP(t *testing.T) 
 }
 
 func TestReconcileServiceRejectsAdditionalPublicIPConflictBeforeMutation(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	tests := []struct {
 		name                       string
 		serviceIP                  string
@@ -7364,7 +7644,7 @@ func TestReconcileServiceRejectsAdditionalPublicIPConflictBeforeMutation(t *test
 		managedFrontendIPs         []string
 		frontendOnAnotherManagedLB bool
 		publicIPResourceGroup      string
-		existingStatus             []v1.LoadBalancerIngress
+		existingStatusIPs          []string
 		subnet                     *armnetwork.Subnet
 		expectedConflictIPs        []string
 	}{
@@ -7417,10 +7697,8 @@ func TestReconcileServiceRejectsAdditionalPublicIPConflictBeforeMutation(t *test
 			additionalIPs:         "203.0.113.10,10.10.0.2",
 			managedFrontendIPs:    []string{"10.10.0.2"},
 			publicIPResourceGroup: "rg",
-			existingStatus: []v1.LoadBalancerIngress{
-				{IP: "1.2.3.4"},
-			},
-			expectedConflictIPs: []string{"10.10.0.2"},
+			existingStatusIPs:     []string{"1.2.3.4"},
+			expectedConflictIPs:   []string{"10.10.0.2"},
 		},
 		{
 			name:                  "existing external Service with conflicting additional IP already in status",
@@ -7428,11 +7706,8 @@ func TestReconcileServiceRejectsAdditionalPublicIPConflictBeforeMutation(t *test
 			additionalIPs:         "203.0.113.10,10.10.0.2",
 			managedFrontendIPs:    []string{"10.10.0.2"},
 			publicIPResourceGroup: "rg",
-			existingStatus: []v1.LoadBalancerIngress{
-				{IP: "1.2.3.4"},
-				{IP: "10.10.0.2"},
-			},
-			expectedConflictIPs: []string{"10.10.0.2"},
+			existingStatusIPs:     []string{"1.2.3.4", "10.10.0.2"},
+			expectedConflictIPs:   []string{"10.10.0.2"},
 		},
 		{
 			name:                "IPv4 frontend on managed internal LB",
@@ -7452,15 +7727,12 @@ func TestReconcileServiceRejectsAdditionalPublicIPConflictBeforeMutation(t *test
 			expectedConflictIPs:   []string{"10.0.0.10"},
 		},
 		{
-			name:            "external to internal switch rejects IPv4 additional IP selected from status inside selected subnet before frontend creation",
-			serviceIP:       "10.0.0.10",
-			additionalIPs:   "10.0.0.10",
-			internal:        true,
-			frontendPending: true,
-			existingStatus: []v1.LoadBalancerIngress{
-				{IP: "203.0.113.20"},
-				{IP: "10.0.0.10"},
-			},
+			name:                "external to internal switch rejects IPv4 additional IP selected from status inside selected subnet before frontend creation",
+			serviceIP:           "10.0.0.10",
+			additionalIPs:       "10.0.0.10",
+			internal:            true,
+			frontendPending:     true,
+			existingStatusIPs:   []string{"203.0.113.20", "10.0.0.10"},
 			subnet:              &armnetwork.Subnet{Properties: &armnetwork.SubnetPropertiesFormat{AddressPrefixes: to.SliceOfPtrs("10.0.0.0/24")}},
 			expectedConflictIPs: []string{"10.0.0.10"},
 		},
@@ -7508,23 +7780,33 @@ func TestReconcileServiceRejectsAdditionalPublicIPConflictBeforeMutation(t *test
 			// Any VMSet, backend pool, or NSG call means conflict validation happened too late.
 			az.VMSet = NewMockVMSet(ctrl)
 
-			annotations := map[string]string{
-				consts.ServiceAnnotationAdditionalPublicIPs: test.additionalIPs,
+			family := v1.IPv4Protocol
+			if test.isIPv6 {
+				family = v1.IPv6Protocol
 			}
+			serviceFixture := k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service1").
+				WithUID("service1").
+				WithIPFamilies(family).
+				WithPorts(k8sFx.TCPPort(80)).
+				WithAdditionalPublicIPs(test.additionalIPs)
 			if test.internal {
-				annotations[consts.ServiceAnnotationLoadBalancerInternal] = consts.TrueAnnotationValue
+				serviceFixture.WithInternalEnabled()
 			}
 			if test.servicePIPName != "" {
-				annotations[consts.ServiceAnnotationPIPNameDualStack[test.isIPv6]] = test.servicePIPName
+				serviceFixture.WithPIPName(family, test.servicePIPName)
 			}
 			if test.servicePIPPrefixID != "" {
-				annotations[consts.ServiceAnnotationPIPPrefixIDDualStack[test.isIPv6]] = test.servicePIPPrefixID
+				serviceFixture.WithPIPPrefixID(family, test.servicePIPPrefixID)
 			}
 			if test.serviceLoadBalancerIP != "" {
-				annotations[consts.ServiceAnnotationLoadBalancerIPDualStack[test.isIPv6]] = test.serviceLoadBalancerIP
+				serviceFixture.WithLoadBalancerIP(family, test.serviceLoadBalancerIP)
 			}
-			service := getTestService("service1", v1.ProtocolTCP, annotations, test.isIPv6, 80)
-			service.Status.LoadBalancer.Ingress = test.existingStatus
+			if test.existingStatusIPs != nil {
+				serviceFixture.WithIngressIPs(test.existingStatusIPs)
+			}
+			service := serviceFixture.Build()
 			originalStatus := service.Status.LoadBalancer.DeepCopy()
 			loadBalancerName := testClusterName
 			if test.internal {
@@ -7672,6 +7954,8 @@ func TestReconcileServiceRejectsAdditionalPublicIPConflictBeforeMutation(t *test
 }
 
 func TestValidateAdditionalPublicIPs(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	const (
 		additionalIPv4        = "203.0.113.10"
 		additionalIPv6        = "2001:db8::10"
@@ -7711,26 +7995,6 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 	withNonConflictingGeneratedPIP := func(publicIPs ...*armnetwork.PublicIPAddress) []*armnetwork.PublicIPAddress {
 		return append(desiredPIP("testCluster-aservice1", "198.51.100.200", armnetwork.IPVersionIPv4), publicIPs...)
 	}
-	serviceWithAdditionalIPs := func(additionalIPs string, annotations map[string]string, ipFamilies ...v1.IPFamily) v1.Service {
-		serviceAnnotations := make(map[string]string, len(annotations)+1)
-		for key, value := range annotations {
-			serviceAnnotations[key] = value
-		}
-		serviceAnnotations[consts.ServiceAnnotationAdditionalPublicIPs] = additionalIPs
-		if len(ipFamilies) > 1 {
-			return getTestServiceDualStack("service1", v1.ProtocolTCP, serviceAnnotations, 80)
-		}
-		isIPv6 := len(ipFamilies) == 1 && ipFamilies[0] == v1.IPv6Protocol
-		return getTestService("service1", v1.ProtocolTCP, serviceAnnotations, isIPv6, 80)
-	}
-	serviceWithLoadBalancerIP := func(service v1.Service, loadBalancerIP string) v1.Service {
-		service.Spec.LoadBalancerIP = loadBalancerIP
-		return service
-	}
-	serviceWithStatus := func(service v1.Service, ingresses ...v1.LoadBalancerIngress) v1.Service {
-		service.Status.LoadBalancer.Ingress = ingresses
-		return service
-	}
 	type publicIPListFixture struct {
 		resourceGroup string
 		publicIPs     []*armnetwork.PublicIPAddress
@@ -7760,56 +8024,84 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 	}{
 		{
 			name:    "allows Service without additional public IP annotation",
-			service: getTestService("service1", v1.ProtocolTCP, nil, false, 80),
+			service: k8sFx.Service().Build(),
 		},
 		{
-			name:          "returns error for invalid additional public IP annotation",
-			service:       serviceWithAdditionalIPs("not-an-ip", nil),
+			name: "returns error for invalid additional public IP annotation",
+			service: k8sFx.Service().
+				WithAdditionalPublicIPs("not-an-ip").
+				Build(),
 			expectedError: `invalid service annotation service.beta.kubernetes.io/azure-additional-public-ips:not-an-ip`,
 		},
 		{
-			name:          "allows additional IP when there are no managed load balancers",
-			service:       serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "allows additional IP when there are no managed load balancers",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			publicIPLists: nonConflictingGeneratedPIPFixture,
 		},
 		{
-			name:          "allows external Service with private additional IP without subnet lookup",
-			service:       serviceWithAdditionalIPs(additionalPrivateIPv4, nil),
+			name: "allows external Service with private additional IP without subnet lookup",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalPrivateIPv4).
+				Build(),
 			publicIPLists: nonConflictingGeneratedPIPFixture,
 		},
 		{
-			name:    "allows additional IP when generated PIP is absent",
-			service: serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "allows additional IP when generated PIP is absent",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
 				calls:         2,
 			}},
 		},
 		{
-			name:          "allows additional IP when managed load balancer is nil",
-			service:       serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "allows additional IP when managed load balancer is nil",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs:    []*armnetwork.LoadBalancer{nil},
 			publicIPLists: nonConflictingGeneratedPIPFixture,
 		},
 		{
-			name:    "allows additional IP when managed load balancer has no properties",
-			service: serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "allows additional IP when managed load balancer has no properties",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: []*armnetwork.LoadBalancer{{
 				Name: ptr.To(testClusterName),
 			}},
 			publicIPLists: nonConflictingGeneratedPIPFixture,
 		},
 		{
-			name:          "allows additional IP when managed load balancer has no frontends",
-			service:       serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "allows additional IP when managed load balancer has no frontends",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs:    managedLBs(),
 			publicIPLists: nonConflictingGeneratedPIPFixture,
 		},
 		{
 			name: "rejects IPv4 additional IP matching desired PIP selected by name before frontend creation",
-			service: serviceWithAdditionalIPs(additionalIPv4, map[string]string{
-				consts.ServiceAnnotationPIPNameDualStack[false]: "desired-pip",
-			}),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				WithPIPName(v1.IPv4Protocol, "desired-pip").
+				Build(),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
 				publicIPs:     desiredPIP("desired-pip", additionalIPv4, armnetwork.IPVersionIPv4),
@@ -7819,9 +8111,11 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 		},
 		{
 			name: "rejects IPv4 additional IP matching desired PIP selected by address before frontend creation",
-			service: serviceWithAdditionalIPs(additionalIPv4, map[string]string{
-				consts.ServiceAnnotationLoadBalancerIPDualStack[false]: additionalIPv4,
-			}),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				WithLoadBalancerIP(v1.IPv4Protocol, additionalIPv4).
+				Build(),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
 				publicIPs:     desiredPIP("desired-pip", additionalIPv4, armnetwork.IPVersionIPv4),
@@ -7830,8 +8124,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `additional public IPs [203.0.113.10] conflict with frontends of managed load balancers`,
 		},
 		{
-			name:    "rejects IPv4 additional IP matching desired PIP selected by spec before frontend creation",
-			service: serviceWithLoadBalancerIP(serviceWithAdditionalIPs(additionalIPv4, nil), additionalIPv4),
+			name: "rejects IPv4 additional IP matching desired PIP selected by spec before frontend creation",
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				WithSpecLoadBalancerIP(additionalIPv4).
+				Build(),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
 				publicIPs:     desiredPIP("desired-pip", additionalIPv4, armnetwork.IPVersionIPv4),
@@ -7841,9 +8139,11 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 		},
 		{
 			name: "rejects IPv6 additional IP matching desired PIP selected by name before frontend creation",
-			service: serviceWithAdditionalIPs(additionalIPv6, map[string]string{
-				consts.ServiceAnnotationPIPNameDualStack[true]: "desired-pip",
-			}, v1.IPv6Protocol),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv6Protocol).
+				WithAdditionalPublicIPs(additionalIPv6).
+				WithPIPName(v1.IPv6Protocol, "desired-pip").
+				Build(),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
 				publicIPs:     desiredPIP("desired-pip", additionalIPv6, armnetwork.IPVersionIPv6),
@@ -7853,9 +8153,11 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 		},
 		{
 			name: "rejects IPv6 additional IP matching desired PIP selected by address before frontend creation",
-			service: serviceWithAdditionalIPs(additionalIPv6, map[string]string{
-				consts.ServiceAnnotationLoadBalancerIPDualStack[true]: additionalIPv6,
-			}, v1.IPv6Protocol),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv6Protocol).
+				WithAdditionalPublicIPs(additionalIPv6).
+				WithLoadBalancerIP(v1.IPv6Protocol, additionalIPv6).
+				Build(),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
 				publicIPs:     desiredPIP("desired-pip", additionalIPv6, armnetwork.IPVersionIPv6),
@@ -7864,8 +8166,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `additional public IPs [2001:db8::10] conflict with frontends of managed load balancers`,
 		},
 		{
-			name:    "rejects IPv6 additional IP matching desired PIP selected by spec before frontend creation",
-			service: serviceWithLoadBalancerIP(serviceWithAdditionalIPs(additionalIPv6, nil, v1.IPv6Protocol), additionalIPv6),
+			name: "rejects IPv6 additional IP matching desired PIP selected by spec before frontend creation",
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv6Protocol).
+				WithAdditionalPublicIPs(additionalIPv6).
+				WithSpecLoadBalancerIP(additionalIPv6).
+				Build(),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
 				publicIPs:     desiredPIP("desired-pip", additionalIPv6, armnetwork.IPVersionIPv6),
@@ -7875,10 +8181,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 		},
 		{
 			name: "rejects additional IP matching desired PIP in another resource group before frontend creation",
-			service: serviceWithAdditionalIPs(additionalIPv4, map[string]string{
-				consts.ServiceAnnotationPIPNameDualStack[false]:   "desired-pip",
-				consts.ServiceAnnotationLoadBalancerResourceGroup: "desired-pip-rg",
-			}),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				WithPIPName(v1.IPv4Protocol, "desired-pip").
+				WithLoadBalancerResourceGroup("desired-pip-rg").
+				Build(),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "desired-pip-rg",
 				publicIPs:     desiredPIP("desired-pip", additionalIPv4, armnetwork.IPVersionIPv4),
@@ -7888,10 +8196,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 		},
 		{
 			name: "rejects dual-stack additional IPs matching desired PIPs before frontend creation",
-			service: serviceWithAdditionalIPs(additionalIPv4+","+additionalIPv6, map[string]string{
-				consts.ServiceAnnotationPIPNameDualStack[false]: "desired-pip-v4",
-				consts.ServiceAnnotationPIPNameDualStack[true]:  "desired-pip-v6",
-			}, v1.IPv4Protocol, v1.IPv6Protocol),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithAdditionalPublicIPs(additionalIPv4, additionalIPv6).
+				WithPIPName(v1.IPv4Protocol, "desired-pip-v4").
+				WithPIPName(v1.IPv6Protocol, "desired-pip-v6").
+				Build(),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
 				publicIPs:     append(desiredPIP("desired-pip-v4", additionalIPv4, armnetwork.IPVersionIPv4), desiredPIP("desired-pip-v6", additionalIPv6, armnetwork.IPVersionIPv6)...),
@@ -7900,8 +8210,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `additional public IPs [203.0.113.10 2001:db8::10] conflict with frontends of managed load balancers`,
 		},
 		{
-			name:    "rejects additional IP matching existing generated PIP before frontend creation",
-			service: serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "rejects additional IP matching existing generated PIP before frontend creation",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
 				publicIPs:     desiredPIP("testCluster-aservice1", additionalIPv4, armnetwork.IPVersionIPv4),
@@ -7911,9 +8225,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 		},
 		{
 			name: "rejects additional IP matching existing prefix-backed generated PIP before frontend creation",
-			service: serviceWithAdditionalIPs(additionalIPv4, map[string]string{
-				consts.ServiceAnnotationPIPPrefixIDDualStack[false]: "/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPPrefixes/prefix",
-			}),
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				WithPIPPrefixID(v1.IPv4Protocol, "/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPPrefixes/prefix").
+				Build(),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
 				publicIPs: []*armnetwork.PublicIPAddress{{
@@ -7933,9 +8250,11 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 		},
 		{
 			name: "allows additional IP not matching desired PIP before frontend creation",
-			service: serviceWithAdditionalIPs(additionalIPv4, map[string]string{
-				consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "198.51.100.10",
-			}),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				WithLoadBalancerIP(v1.IPv4Protocol, "198.51.100.10").
+				Build(),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
 				publicIPs:     desiredPIP("desired-pip", "198.51.100.10", armnetwork.IPVersionIPv4),
@@ -7944,16 +8263,24 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 		},
 		{
 			name: "returns error when desired public IP selection is invalid",
-			service: serviceWithAdditionalIPs(additionalIPv4, map[string]string{
-				consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "not-an-ip",
-			}),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				WithLoadBalancerIP(v1.IPv4Protocol, "not-an-ip").
+				Build(),
 			expectedError: `determine public IP for service "default/service1": external Service "default/service1" has invalid LoadBalancer IP "not-an-ip"`,
 		},
 		{
 			name: "returns error when lookup of desired PIP fails",
-			service: serviceWithAdditionalIPs(additionalIPv4, map[string]string{
-				consts.ServiceAnnotationPIPNameDualStack[false]: "desired-pip",
-			}),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				WithPIPName(v1.IPv4Protocol, "desired-pip").
+				Build(),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
 				calls:         1,
@@ -7963,9 +8290,13 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 		},
 		{
 			name: "returns error when desired PIP selected by name is missing after cache refresh",
-			service: serviceWithAdditionalIPs(additionalIPv4, map[string]string{
-				consts.ServiceAnnotationPIPNameDualStack[false]: "desired-pip",
-			}),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				WithPIPName(v1.IPv4Protocol, "desired-pip").
+				Build(),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
 				calls:         2,
@@ -7974,9 +8305,13 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 		},
 		{
 			name: "returns error when desired PIP has no address",
-			service: serviceWithAdditionalIPs(additionalIPv4, map[string]string{
-				consts.ServiceAnnotationPIPNameDualStack[false]: "desired-pip",
-			}),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				WithPIPName(v1.IPv4Protocol, "desired-pip").
+				Build(),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
 				publicIPs: []*armnetwork.PublicIPAddress{{
@@ -7989,9 +8324,13 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 		},
 		{
 			name: "returns error when desired PIP has invalid address",
-			service: serviceWithAdditionalIPs(additionalIPv4, map[string]string{
-				consts.ServiceAnnotationPIPNameDualStack[false]: "desired-pip",
-			}),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				WithPIPName(v1.IPv4Protocol, "desired-pip").
+				Build(),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
 				publicIPs: []*armnetwork.PublicIPAddress{{
@@ -8006,145 +8345,182 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 		},
 		{
 			name: "allows internal Service requiring dynamic private IP without subnet lookup",
-			service: serviceWithAdditionalIPs(additionalPrivateIPv4, map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal: consts.TrueAnnotationValue,
-			}),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalPrivateIPv4).
+				WithInternalEnabled().
+				Build(),
 		},
 		{
 			name: "rejects internal IPv4 additional IP selected from Service status inside selected subnet before frontend creation",
-			service: serviceWithStatus(serviceWithAdditionalIPs(additionalPrivateIPv4, map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal: consts.TrueAnnotationValue,
-			}),
-				v1.LoadBalancerIngress{IP: "203.0.113.20"},
-				v1.LoadBalancerIngress{IP: additionalPrivateIPv4},
-			),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalPrivateIPv4).
+				WithInternalEnabled().
+				WithIngressIPs([]string{"203.0.113.20", additionalPrivateIPv4}).
+				Build(),
 			subnetGet:     &subnetGetFixture{resourceGroup: "vnet-rg", subnet: ipv4Subnet},
 			expectedError: `additional public IPs [10.0.0.10] conflict with frontends of managed load balancers`,
 		},
 		{
 			name: "rejects internal IPv6 additional IP selected from Service status inside selected subnet before frontend creation",
-			service: serviceWithStatus(serviceWithAdditionalIPs(additionalPrivateIPv6, map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal: consts.TrueAnnotationValue,
-			}, v1.IPv6Protocol),
-				v1.LoadBalancerIngress{IP: "2001:db8::20"},
-				v1.LoadBalancerIngress{IP: additionalPrivateIPv6},
-			),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv6Protocol).
+				WithAdditionalPublicIPs(additionalPrivateIPv6).
+				WithInternalEnabled().
+				WithIngressIPs([]string{"2001:db8::20", additionalPrivateIPv6}).
+				Build(),
 			subnetGet:     &subnetGetFixture{subnet: ipv6Subnet},
 			expectedError: `additional public IPs [fd00::10] conflict with frontends of managed load balancers`,
 		},
 		{
 			name: "rejects dual-stack internal additional IPs selected from Service status inside selected subnet with one subnet lookup",
-			service: serviceWithStatus(serviceWithAdditionalIPs(additionalPrivateIPv4+","+additionalPrivateIPv6, map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal: consts.TrueAnnotationValue,
-			}, v1.IPv4Protocol, v1.IPv6Protocol),
-				v1.LoadBalancerIngress{IP: "203.0.113.20"},
-				v1.LoadBalancerIngress{IP: "2001:db8::20"},
-				v1.LoadBalancerIngress{IP: additionalPrivateIPv4},
-				v1.LoadBalancerIngress{IP: additionalPrivateIPv6},
-			),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithAdditionalPublicIPs(additionalPrivateIPv4, additionalPrivateIPv6).
+				WithInternalEnabled().
+				WithIngressIPs([]string{"203.0.113.20", "2001:db8::20", additionalPrivateIPv4, additionalPrivateIPv6}).
+				Build(),
 			subnetGet:     &subnetGetFixture{subnet: dualStackSubnet},
 			expectedError: `additional public IPs [10.0.0.10 fd00::10] conflict with frontends of managed load balancers`,
 		},
 		{
 			name: "allows internal IPv4 additional IP in Service status outside selected subnet",
-			service: serviceWithStatus(serviceWithAdditionalIPs(additionalIPv4, map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal: consts.TrueAnnotationValue,
-			}),
-				v1.LoadBalancerIngress{IP: additionalIPv4},
-			),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				WithInternalEnabled().
+				WithIngressIPs([]string{additionalIPv4}).
+				Build(),
 			subnetGet: &subnetGetFixture{subnet: ipv4Subnet},
 		},
 		{
 			name: "returns error when lookup of subnet for status-derived internal IP fails",
-			service: serviceWithStatus(serviceWithAdditionalIPs(additionalPrivateIPv4, map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal: consts.TrueAnnotationValue,
-			}),
-				v1.LoadBalancerIngress{IP: additionalPrivateIPv4},
-			),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalPrivateIPv4).
+				WithInternalEnabled().
+				WithIngressIPs([]string{additionalPrivateIPv4}).
+				Build(),
 			subnetGet:     &subnetGetFixture{err: errors.New("get subnet failed")},
 			expectedError: `get subnet "subnet" selected by service "default/service1": get subnet failed`,
 		},
 		{
 			name: "returns error when subnet for status-derived internal IP is missing",
-			service: serviceWithStatus(serviceWithAdditionalIPs(additionalPrivateIPv4, map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal: consts.TrueAnnotationValue,
-			}),
-				v1.LoadBalancerIngress{IP: additionalPrivateIPv4},
-			),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalPrivateIPv4).
+				WithInternalEnabled().
+				WithIngressIPs([]string{additionalPrivateIPv4}).
+				Build(),
 			subnetGet:     &subnetGetFixture{err: &azcore.ResponseError{StatusCode: http.StatusNotFound}},
 			expectedError: `subnet "subnet" selected by service "default/service1" was not found in virtual network "vnet"`,
 		},
 		{
 			name: "rejects internal IPv4 additional IP matching desired static private IP selected by annotation before frontend creation",
-			service: serviceWithAdditionalIPs(additionalPrivateIPv4, map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal:           consts.TrueAnnotationValue,
-				consts.ServiceAnnotationLoadBalancerIPDualStack[false]: additionalPrivateIPv4,
-			}),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalPrivateIPv4).
+				WithInternalEnabled().
+				WithLoadBalancerIP(v1.IPv4Protocol, additionalPrivateIPv4).
+				Build(),
 			expectedError: `additional public IPs [10.0.0.10] conflict with frontends of managed load balancers`,
 		},
 		{
 			name: "rejects internal IPv4 additional IP matching desired static private IP selected by spec before frontend creation",
-			service: serviceWithLoadBalancerIP(serviceWithAdditionalIPs(additionalPrivateIPv4, map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal: consts.TrueAnnotationValue,
-			}), additionalPrivateIPv4),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalPrivateIPv4).
+				WithInternalEnabled().
+				WithSpecLoadBalancerIP(additionalPrivateIPv4).
+				Build(),
 			expectedError: `additional public IPs [10.0.0.10] conflict with frontends of managed load balancers`,
 		},
 		{
 			name: "rejects internal IPv6 additional IP matching desired static private IP selected by annotation before frontend creation",
-			service: serviceWithAdditionalIPs(additionalPrivateIPv6, map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal:          consts.TrueAnnotationValue,
-				consts.ServiceAnnotationLoadBalancerIPDualStack[true]: additionalPrivateIPv6,
-			}, v1.IPv6Protocol),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv6Protocol).
+				WithAdditionalPublicIPs(additionalPrivateIPv6).
+				WithInternalEnabled().
+				WithLoadBalancerIP(v1.IPv6Protocol, additionalPrivateIPv6).
+				Build(),
 			expectedError: `additional public IPs [fd00::10] conflict with frontends of managed load balancers`,
 		},
 		{
 			name: "rejects internal IPv6 additional IP matching desired static private IP selected by spec before frontend creation",
-			service: serviceWithLoadBalancerIP(serviceWithAdditionalIPs(additionalPrivateIPv6, map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal: consts.TrueAnnotationValue,
-			}, v1.IPv6Protocol), additionalPrivateIPv6),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv6Protocol).
+				WithAdditionalPublicIPs(additionalPrivateIPv6).
+				WithInternalEnabled().
+				WithSpecLoadBalancerIP(additionalPrivateIPv6).
+				Build(),
 			expectedError: `additional public IPs [fd00::10] conflict with frontends of managed load balancers`,
 		},
 		{
 			name: "rejects dual-stack internal additional IPs matching desired static private IPs before frontend creation",
-			service: serviceWithAdditionalIPs(additionalPrivateIPv4+","+additionalPrivateIPv6, map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal:           consts.TrueAnnotationValue,
-				consts.ServiceAnnotationLoadBalancerIPDualStack[false]: additionalPrivateIPv4,
-				consts.ServiceAnnotationLoadBalancerIPDualStack[true]:  additionalPrivateIPv6,
-			}, v1.IPv4Protocol, v1.IPv6Protocol),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithAdditionalPublicIPs(additionalPrivateIPv4, additionalPrivateIPv6).
+				WithInternalEnabled().
+				WithLoadBalancerIP(v1.IPv4Protocol, additionalPrivateIPv4).
+				WithLoadBalancerIP(v1.IPv6Protocol, additionalPrivateIPv6).
+				Build(),
 			expectedError: `additional public IPs [10.0.0.10 fd00::10] conflict with frontends of managed load balancers`,
 		},
 		{
 			name: "allows internal additional IP not matching desired static private IP before frontend creation",
-			service: serviceWithAdditionalIPs(additionalPrivateIPv4, map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal:           consts.TrueAnnotationValue,
-				consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "10.0.0.20",
-			}),
+			service: k8sFx.Service().
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalPrivateIPv4).
+				WithInternalEnabled().
+				WithLoadBalancerIP(v1.IPv4Protocol, "10.0.0.20").
+				Build(),
 		},
 		{
 			name: "returns error when desired static private IP is invalid",
-			service: serviceWithAdditionalIPs(additionalPrivateIPv4, map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal:           consts.TrueAnnotationValue,
-				consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "not-an-ip",
-			}),
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalPrivateIPv4).
+				WithInternalEnabled().
+				WithLoadBalancerIP(v1.IPv4Protocol, "not-an-ip").
+				Build(),
 			expectedError: `parse private IP "not-an-ip" selected by service "default/service1"`,
 		},
 		{
-			name:          "allows additional IP when frontend is nil",
-			service:       serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "allows additional IP when frontend is nil",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs:    managedLBs(nil),
 			publicIPLists: nonConflictingGeneratedPIPFixture,
 		},
 		{
-			name:    "allows additional IP when frontend has no properties",
-			service: serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "allows additional IP when frontend has no properties",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(&armnetwork.FrontendIPConfiguration{
 				Name: ptr.To("frontend"),
 			}),
 			publicIPLists: nonConflictingGeneratedPIPFixture,
 		},
 		{
-			name:    "allows additional IP while dynamic private IP of frontend on managed LB is unallocated",
-			service: serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "allows additional IP while dynamic private IP of frontend on managed LB is unallocated",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(&armnetwork.FrontendIPConfiguration{
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
 					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodDynamic),
@@ -8153,8 +8529,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			publicIPLists: nonConflictingGeneratedPIPFixture,
 		},
 		{
-			name:    "returns error when static private IP of frontend on managed LB is missing",
-			service: serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "returns error when static private IP of frontend on managed LB is missing",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(&armnetwork.FrontendIPConfiguration{
 				Name: ptr.To("frontend"),
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
@@ -8165,8 +8545,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `managed load balancer "testCluster" frontend "frontend" has no IP address`,
 		},
 		{
-			name:    "rejects additional IP matching dynamically allocated private IP of frontend on managed LB",
-			service: serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "rejects additional IP matching dynamically allocated private IP of frontend on managed LB",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(&armnetwork.FrontendIPConfiguration{
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
 					PrivateIPAddress:          ptr.To(additionalIPv4),
@@ -8177,8 +8561,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `additional public IPs [203.0.113.10] conflict with frontends of managed load balancers`,
 		},
 		{
-			name:    "allows additional IP not matching dynamically allocated private IP of frontend on managed LB",
-			service: serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "allows additional IP not matching dynamically allocated private IP of frontend on managed LB",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(&armnetwork.FrontendIPConfiguration{
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
 					PrivateIPAddress:          ptr.To("198.51.100.10"),
@@ -8188,8 +8576,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			publicIPLists: nonConflictingGeneratedPIPFixture,
 		},
 		{
-			name:    "rejects additional IP matching static private IP of frontend on managed LB",
-			service: serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "rejects additional IP matching static private IP of frontend on managed LB",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(&armnetwork.FrontendIPConfiguration{
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
 					PrivateIPAddress:          ptr.To(additionalIPv4),
@@ -8200,8 +8592,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `additional public IPs [203.0.113.10] conflict with frontends of managed load balancers`,
 		},
 		{
-			name:    "reports duplicate conflicting additional IP once",
-			service: serviceWithAdditionalIPs(additionalIPv4+","+additionalIPv4, nil),
+			name: "reports duplicate conflicting additional IP once",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4, additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(&armnetwork.FrontendIPConfiguration{
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
 					PrivateIPAddress:          ptr.To(additionalIPv4),
@@ -8212,8 +8608,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `additional public IPs [203.0.113.10] conflict with frontends of managed load balancers`,
 		},
 		{
-			name:    "allows additional IP not matching static private IP of frontend on managed LB",
-			service: serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "allows additional IP not matching static private IP of frontend on managed LB",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(&armnetwork.FrontendIPConfiguration{
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
 					PrivateIPAddress:          ptr.To("198.51.100.10"),
@@ -8223,8 +8623,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			publicIPLists: nonConflictingGeneratedPIPFixture,
 		},
 		{
-			name:    "returns error when private IP of frontend on managed LB is invalid",
-			service: serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "returns error when private IP of frontend on managed LB is invalid",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(&armnetwork.FrontendIPConfiguration{
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
 					PrivateIPAddress: ptr.To("not-an-ip"),
@@ -8234,8 +8638,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `parse managed load balancer "testCluster" frontend IP "not-an-ip"`,
 		},
 		{
-			name:       "rejects IPv4 additional IP matching PIP referenced by frontend on managed LB",
-			service:    serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "rejects IPv4 additional IP matching PIP referenced by frontend on managed LB",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(publicFrontend("rg", "pip-v4")),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
@@ -8251,8 +8659,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `additional public IPs [203.0.113.10] conflict with frontends of managed load balancers`,
 		},
 		{
-			name:       "allows IPv4 additional IP not matching PIP referenced by frontend on managed LB",
-			service:    serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "allows IPv4 additional IP not matching PIP referenced by frontend on managed LB",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(publicFrontend("rg", "pip-v4")),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
@@ -8267,8 +8679,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			}},
 		},
 		{
-			name:       "rejects IPv6 additional IP matching PIP referenced by frontend on managed LB",
-			service:    serviceWithAdditionalIPs(additionalIPv6, nil),
+			name: "rejects IPv6 additional IP matching PIP referenced by frontend on managed LB",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv6).
+				Build(),
 			managedLBs: managedLBs(publicFrontend("rg", "pip-v6")),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
@@ -8284,8 +8700,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `additional public IPs [2001:db8::10] conflict with frontends of managed load balancers`,
 		},
 		{
-			name:       "allows IPv6 additional IP not matching PIP referenced by frontend on managed LB",
-			service:    serviceWithAdditionalIPs(additionalIPv6, nil),
+			name: "allows IPv6 additional IP not matching PIP referenced by frontend on managed LB",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv6).
+				Build(),
 			managedLBs: managedLBs(publicFrontend("rg", "pip-v6")),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
@@ -8300,8 +8720,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			}},
 		},
 		{
-			name:       "rejects additional IP matching PIP in another resource group referenced by frontend on managed LB",
-			service:    serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "rejects additional IP matching PIP in another resource group referenced by frontend on managed LB",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(publicFrontend("FRONTEND-rg", "pip")),
 			publicIPLists: []publicIPListFixture{
 				{resourceGroup: "rg", publicIPs: withNonConflictingGeneratedPIP(), calls: 1},
@@ -8319,8 +8743,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `additional public IPs [203.0.113.10] conflict with frontends of managed load balancers`,
 		},
 		{
-			name:    "returns error when frontend on managed LB has PIP reference without ID",
-			service: serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "returns error when frontend on managed LB has PIP reference without ID",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(&armnetwork.FrontendIPConfiguration{
 				Name: ptr.To("frontend"),
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
@@ -8331,8 +8759,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `managed load balancer "testCluster" frontend "frontend" has no public IP ID`,
 		},
 		{
-			name:    "returns error when frontend on managed LB has malformed PIP reference ID",
-			service: serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "returns error when frontend on managed LB has malformed PIP reference ID",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(&armnetwork.FrontendIPConfiguration{
 				Name: ptr.To("frontend"),
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
@@ -8343,8 +8775,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `get public IP resource group from ID for managed load balancer "testCluster" frontend "frontend"`,
 		},
 		{
-			name:    "returns error when frontend PIP ID on managed LB has no resource name",
-			service: serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "returns error when frontend PIP ID on managed LB has no resource name",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(&armnetwork.FrontendIPConfiguration{
 				Name: ptr.To("frontend"),
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
@@ -8357,8 +8793,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `get public IP name from ID for managed load balancer "testCluster" frontend "frontend"`,
 		},
 		{
-			name:    "returns error when frontend PIP reference on managed LB targets different resource type",
-			service: serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "returns error when frontend PIP reference on managed LB targets different resource type",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(&armnetwork.FrontendIPConfiguration{
 				Name: ptr.To("frontend"),
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
@@ -8371,8 +8811,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `get public IP resource group from ID for managed load balancer "testCluster" frontend "frontend"`,
 		},
 		{
-			name:       "returns error when lookup of PIP referenced by frontend on managed LB fails",
-			service:    serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "returns error when lookup of PIP referenced by frontend on managed LB fails",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(publicFrontend("frontend-rg", "pip")),
 			publicIPLists: []publicIPListFixture{
 				{resourceGroup: "rg", publicIPs: withNonConflictingGeneratedPIP(), calls: 1},
@@ -8381,8 +8825,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `get public IP "pip" for managed load balancer "testCluster": list public IPs failed`,
 		},
 		{
-			name:       "returns error when PIP referenced by frontend on managed LB is missing after cache refresh",
-			service:    serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "returns error when PIP referenced by frontend on managed LB is missing after cache refresh",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(publicFrontend("rg", "missing-pip")),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
@@ -8392,8 +8840,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `public IP "missing-pip" for managed load balancer "testCluster" was not found`,
 		},
 		{
-			name:       "returns error when PIP referenced by frontend on managed LB has no address",
-			service:    serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "returns error when PIP referenced by frontend on managed LB has no address",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(publicFrontend("rg", "pip")),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
@@ -8406,8 +8858,12 @@ func TestValidateAdditionalPublicIPs(t *testing.T) {
 			expectedError: `public IP "pip" for managed load balancer "testCluster" has no IP address`,
 		},
 		{
-			name:       "returns error when PIP referenced by frontend on managed LB has invalid address",
-			service:    serviceWithAdditionalIPs(additionalIPv4, nil),
+			name: "returns error when PIP referenced by frontend on managed LB has invalid address",
+			service: k8sFx.Service().
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAdditionalPublicIPs(additionalIPv4).
+				Build(),
 			managedLBs: managedLBs(publicFrontend("rg", "pip")),
 			publicIPLists: []publicIPListFixture{{
 				resourceGroup: "rg",
@@ -8524,7 +8980,11 @@ func TestSafeDeletePublicIP(t *testing.T) {
 				},
 			})
 			assert.NoError(t, err)
-			service := getTestService("test1", v1.ProtocolTCP, nil, false, 80)
+			service := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				Build()
 			if test.listError == nil {
 				mockLBsClient := az.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
 				mockLBsClient.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil)
@@ -9268,8 +9728,13 @@ func TestReconcilePublicIPsCommon(t *testing.T) {
 			if test.expectedClientGet != nil {
 				(*test.expectedClientGet)(mockPIPsClient)
 			}
-			service := getTestServiceDualStack("test1", v1.ProtocolTCP, nil, 80)
-			service.Annotations = test.annotations
+			service := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithAnnotations(test.annotations).
+				Build()
 			for _, pip := range test.existingPIPs {
 				savedPips[*pip.Name] = pip
 				getter := mockPIPsClient.EXPECT().Get(gomock.Any(), "rg", *pip.Name, gomock.Any()).AnyTimes()
@@ -9439,8 +9904,13 @@ func TestReconcilePublicIPsDeleteUnwantedFromOtherRG(t *testing.T) {
 	for _, test := range testCases {
 		t.Run(test.desc, func(t *testing.T) {
 			az := GetTestCloud(ctrl)
-			service := getTestService("test1", v1.ProtocolTCP, nil, false, 80)
-			service.Annotations = test.annotations
+			service := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAnnotations(test.annotations).
+				Build()
 
 			// Set up mock clients
 			mockPIPsClient := az.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface)
@@ -10088,8 +10558,17 @@ func TestEnsurePublicIPExistsCommon(t *testing.T) {
 			recorder := record.NewFakeRecorder(10)
 			az.eventRecorder = recorder
 
-			service := getTestService("test1", v1.ProtocolTCP, nil, test.isIPv6, 80)
-			service.Annotations = test.additionalAnnotations
+			family := v1.IPv4Protocol
+			if test.isIPv6 {
+				family = v1.IPv6Protocol
+			}
+			service := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(family).
+				WithAnnotations(test.additionalAnnotations).
+				Build()
 			mockPIPsClient := az.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface)
 			createOrUpdateCount := 0
 			if test.shouldPutPIP {
@@ -10163,7 +10642,12 @@ func TestEnsurePublicIPExistsWithExtendedLocation(t *testing.T) {
 
 	az := GetTestCloudWithExtendedLocation(ctrl)
 	az.LoadBalancerSKU = consts.LoadBalancerSKUStandard
-	service := getTestServiceDualStack("test1", v1.ProtocolTCP, nil, 80)
+	service := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("test1").
+		WithUID("test1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		Build()
 
 	exLocName := "microsoftlosangeles1"
 
@@ -10295,7 +10779,10 @@ func TestShouldUpdateLoadBalancer(t *testing.T) {
 		t.Run(test.desc, func(t *testing.T) {
 			az := GetTestCloud(ctrl)
 			az.LoadBalancerSKU = consts.LoadBalancerSKUBasic
-			service := getTestService("test1", v1.ProtocolTCP, nil, false, 80)
+			service := fixture.NewFixture().Kubernetes().Service().
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				Build()
 			v4Enabled, v6Enabled := getIPFamiliesEnabled(&service)
 			service.Spec.Type = test.serviceType
 			setMockPublicIPs(az, 1, v4Enabled, v6Enabled)
@@ -10354,6 +10841,8 @@ func TestShouldUpdateLoadBalancer(t *testing.T) {
 func TestIsBackendPoolPreConfigured(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
+
+	k8sFx := fixture.NewFixture().Kubernetes()
 
 	testCases := []struct {
 		desc                                      string
@@ -10415,13 +10904,11 @@ func TestIsBackendPoolPreConfigured(t *testing.T) {
 		t.Run(test.desc, func(t *testing.T) {
 			az := GetTestCloud(ctrl)
 			az.PreConfiguredBackendPoolLoadBalancerTypes = test.preConfiguredBackendPoolLoadBalancerTypes
-			var service v1.Service
+			serviceFixture := k8sFx.Service()
 			if test.isInternalService {
-				service = getInternalTestService("test", 80)
-			} else {
-				service = getTestService("test", v1.ProtocolTCP, nil, false, 80)
+				serviceFixture.WithInternalEnabled()
 			}
-
+			service := serviceFixture.Build()
 			isPreConfigured := az.isBackendPoolPreConfigured(&service)
 			assert.Equal(t, test.expectedOutput, isPreConfigured)
 		})
@@ -10530,9 +11017,6 @@ func TestUnbindServiceFromPIP(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.Name, func(t *testing.T) {
 			svcName := "ns2/svc2"
-			svc := getTestService(svcName, v1.ProtocolTCP, nil, false, 80)
-			setServiceLoadBalancerIP(&svc, "1.2.3.4")
-
 			pip := &armnetwork.PublicIPAddress{
 				Tags: tt.InputTags,
 			}
@@ -10552,7 +11036,7 @@ func TestIsFrontendIPConfigIsUnsafeToDelete(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	service := getTestService("service1", v1.ProtocolTCP, nil, false, 80)
+	service := fixture.NewFixture().Kubernetes().Service().WithUID("service1").Build()
 	az := GetTestCloud(ctrl)
 	fipID := ptr.To("fip")
 
@@ -10664,7 +11148,13 @@ func TestCheckLoadBalancerResourcesConflicted(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	service := getTestServiceDualStack("service1", v1.ProtocolTCP, nil, 80)
+	k8sFx := fixture.NewFixture().Kubernetes()
+
+	service := k8sFx.Service().
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts(k8sFx.TCPPort(80)).
+		Build()
 	az := GetTestCloud(ctrl)
 
 	testCases := []struct {
@@ -11269,6 +11759,8 @@ func TestEnsureLoadBalancerTagged(t *testing.T) {
 }
 
 func TestRemoveFrontendIPConfigurationFromLoadBalancerDelete(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 	t.Run("removeFrontendIPConfigurationFromLoadBalancer should remove the unwanted frontend IP configuration and delete the orphaned LB", func(t *testing.T) {
@@ -11285,7 +11777,11 @@ func TestRemoveFrontendIPConfigurationFromLoadBalancerDelete(t *testing.T) {
 				PrivateIPAddressVersion: to.Ptr(armnetwork.IPVersionIPv4),
 			},
 		}
-		service := getTestService("svc1", v1.ProtocolTCP, nil, false, 80)
+		service := k8sFx.Service().
+			WithUID("svc1").
+			WithIPFamilies(v1.IPv4Protocol).
+			WithPorts(k8sFx.TCPPort(80)).
+			Build()
 		lb := getTestLoadBalancer(ptr.To("lb"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("testCluster"), service, "standard")
 		bid := "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/k8s-agentpool1-00000000-nic-0/ipConfigurations/ipconfig1"
 		lb.Properties.BackendAddressPools = []*armnetwork.BackendAddressPool{
@@ -11310,6 +11806,7 @@ func TestRemoveFrontendIPConfigurationFromLoadBalancerDelete(t *testing.T) {
 }
 
 func TestRemoveFrontendIPConfigurationFromLoadBalancerUpdate(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
 
 	t.Run("removeFrontendIPConfigurationFromLoadBalancer should remove the unwanted frontend IP configuration and update the LB if there are remaining frontend IP configurations", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
@@ -11328,7 +11825,11 @@ func TestRemoveFrontendIPConfigurationFromLoadBalancerUpdate(t *testing.T) {
 				PrivateIPAddressVersion: to.Ptr(armnetwork.IPVersionIPv4),
 			},
 		}
-		service := getTestService("svc1", v1.ProtocolTCP, nil, false, 80)
+		service := k8sFx.Service().
+			WithUID("svc1").
+			WithIPFamilies(v1.IPv4Protocol).
+			WithPorts(k8sFx.TCPPort(80)).
+			Build()
 		lb := getTestLoadBalancer(ptr.To("lb"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("testCluster"), service, "standard")
 		lb.Properties.FrontendIPConfigurations = append(lb.Properties.FrontendIPConfigurations, &armnetwork.FrontendIPConfiguration{Name: ptr.To("fip1")})
 		mockLBClient := cloud.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
@@ -11340,7 +11841,100 @@ func TestRemoveFrontendIPConfigurationFromLoadBalancerUpdate(t *testing.T) {
 	})
 }
 
+func TestRemoveFrontendIPConfigurationFromLoadBalancerDualStack(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
+
+	// Cover both IP-family orders in every frontend position, with zero to two
+	// unrelated frontends. Removing entries while iterating from first to last
+	// can skip a frontend or panic.
+	for _, frontendCount := range []int{2, 3, 4} {
+		for ipv4Index := range frontendCount {
+			for ipv6Index := range frontendCount {
+				if ipv4Index == ipv6Index {
+					continue
+				}
+				name := fmt.Sprintf("total-frontends=%d/IPv4-index=%d/IPv6-index=%d", frontendCount, ipv4Index, ipv6Index)
+				t.Run(name, func(t *testing.T) {
+					ctrl := gomock.NewController(t)
+					cloud := GetTestCloud(ctrl)
+					service := k8sFx.Service().
+						WithUID("service1").
+						WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+						WithPorts(k8sFx.TCPPort(80)).
+						Build()
+					lb := getTestLoadBalancerDualStack(ptr.To("lb"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), service, consts.LoadBalancerSKUStandard)
+					fips := lb.Properties.FrontendIPConfigurations
+					lb.Properties.FrontendIPConfigurations = make([]*armnetwork.FrontendIPConfiguration, frontendCount)
+					lb.Properties.FrontendIPConfigurations[ipv4Index] = fips[0]
+					lb.Properties.FrontendIPConfigurations[ipv6Index] = fips[1]
+
+					// Fill unused positions with unrelated Services' frontends. Their
+					// frontends, rules, and probes must be preserved.
+					expectedFIPs := make([]*armnetwork.FrontendIPConfiguration, 0, frontendCount-2)
+					expectedRules := make([]*armnetwork.LoadBalancingRule, 0, frontendCount-2)
+					expectedProbes := make([]*armnetwork.Probe, 0, frontendCount-2)
+					for i := range frontendCount {
+						if i == ipv4Index || i == ipv6Index {
+							continue
+						}
+						otherService := k8sFx.Service().
+							WithName(fmt.Sprintf("service%d", i+2)).
+							WithPorts(k8sFx.TCPPort(80)).
+							Build()
+						otherLB := getTestLoadBalancer(ptr.To("lb"), ptr.To("rg"), ptr.To("testCluster"),
+							ptr.To("a"+otherService.Name), otherService, consts.LoadBalancerSKUStandard)
+						otherFIP := otherLB.Properties.FrontendIPConfigurations[0]
+						otherProbe := otherLB.Properties.Probes[0]
+						otherRule := otherLB.Properties.LoadBalancingRules[0]
+						otherFIP.Properties.PublicIPAddress.ID = ptr.To(fmt.Sprintf(
+							"%s/providers/Microsoft.Network/publicIPAddresses/testCluster-%s", rgprefix, *otherFIP.Name))
+						otherProbe.ID = ptr.To(cloud.getLoadBalancerProbeID(*otherLB.Name, *otherProbe.Name))
+						otherRule.Properties.FrontendIPConfiguration.ID = otherFIP.ID
+						otherRule.Properties.Probe.ID = otherProbe.ID
+						lb.Properties.FrontendIPConfigurations[i] = otherFIP
+						lb.Properties.LoadBalancingRules = append(lb.Properties.LoadBalancingRules, otherLB.Properties.LoadBalancingRules...)
+						lb.Properties.Probes = append(lb.Properties.Probes, otherLB.Properties.Probes...)
+						expectedFIPs = append(expectedFIPs, otherLB.Properties.FrontendIPConfigurations...)
+						expectedRules = append(expectedRules, otherLB.Properties.LoadBalancingRules...)
+						expectedProbes = append(expectedProbes, otherLB.Properties.Probes...)
+					}
+
+					mockPLSRepo := cloud.plsRepo.(*privatelinkservice.MockRepository)
+					mockPLSRepo.EXPECT().Get(gomock.Any(), "rg", *fips[0].ID, gomock.Any()).
+						Return(&armnetwork.PrivateLinkService{ID: ptr.To(consts.PrivateLinkServiceNotExistID)}, nil)
+					mockLBClient := cloud.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
+					expectedDeletedLBName := ""
+					if len(expectedFIPs) == 0 {
+						mockLBClient.EXPECT().Delete(gomock.Any(), "rg", "lb").Return(nil)
+						expectedDeletedLBName = "lb"
+					} else {
+						mockLBClient.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "lb", gomock.Any()).
+							DoAndReturn(func(_ context.Context, _, _ string, updatedLB armnetwork.LoadBalancer) (*armnetwork.LoadBalancer, error) {
+								assert.Equal(t, expectedFIPs, updatedLB.Properties.FrontendIPConfigurations)
+								assert.Equal(t, expectedRules, updatedLB.Properties.LoadBalancingRules)
+								assert.Equal(t, expectedProbes, updatedLB.Properties.Probes)
+								return &updatedLB, nil
+							})
+					}
+
+					assert.NotPanics(t, func() {
+						deletedLBName, deletedPLS, err := cloud.removeFrontendIPConfigurationFromLoadBalancer(
+							context.Background(), lb, []*armnetwork.LoadBalancer{lb}, fips, "testCluster", &service)
+						assert.NoError(t, err)
+						assert.Equal(t, expectedDeletedLBName, deletedLBName)
+						assert.False(t, deletedPLS)
+						assert.Equal(t, expectedFIPs, lb.Properties.FrontendIPConfigurations)
+						assert.Equal(t, expectedRules, lb.Properties.LoadBalancingRules)
+						assert.Equal(t, expectedProbes, lb.Properties.Probes)
+					})
+				})
+			}
+		}
+	}
+}
+
 func TestCleanOrphanedLoadBalancerLBInUseByVMSS(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
 
 	t.Run("cleanOrphanedLoadBalancer should retry deleting lb when meeting LoadBalancerInUseByVirtualMachineScaleSet", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
@@ -11361,7 +11955,12 @@ func TestCleanOrphanedLoadBalancerLBInUseByVMSS(t *testing.T) {
 		mockVMSSClient.EXPECT().Get(gomock.Any(), "rg", testVMSSName, gomock.Any()).Return(expectedVMSS, nil)
 		mockVMSSClient.EXPECT().CreateOrUpdate(gomock.Any(), "rg", testVMSSName, gomock.Any()).Return(nil, nil)
 
-		service := getTestService("test", v1.ProtocolTCP, nil, false, 80)
+		service := k8sFx.Service().
+			WithNamespace(metav1.NamespaceDefault).
+			WithName("test").
+			WithIPFamilies(v1.IPv4Protocol).
+			WithPorts(k8sFx.TCPPort(80)).
+			Build()
 		lb := getTestLoadBalancer(ptr.To("test"), ptr.To("rg"), ptr.To("test"), ptr.To("test"), service, consts.LoadBalancerSKUStandard)
 		(lb.Properties.BackendAddressPools)[0].ID = ptr.To(testLBBackendpoolID0)
 
@@ -11380,7 +11979,12 @@ func TestCleanOrphanedLoadBalancerLBInUseByVMSS(t *testing.T) {
 		cloud.VMSet = vmss
 		cloud.LoadBalancerSKU = consts.LoadBalancerSKUStandard
 
-		service := getTestService("test", v1.ProtocolTCP, nil, false, 80)
+		service := k8sFx.Service().
+			WithNamespace(metav1.NamespaceDefault).
+			WithName("test").
+			WithIPFamilies(v1.IPv4Protocol).
+			WithPorts(k8sFx.TCPPort(80)).
+			Build()
 		lb := getTestLoadBalancer(ptr.To("test"), ptr.To("rg"), ptr.To("test"), ptr.To("test"), service, consts.LoadBalancerSKUStandard)
 		(lb.Properties.BackendAddressPools)[0].ID = ptr.To(testLBBackendpoolID0)
 
@@ -11392,6 +11996,7 @@ func TestCleanOrphanedLoadBalancerLBInUseByVMSS(t *testing.T) {
 }
 
 func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
 
 	for _, tc := range []struct {
 		description               string
@@ -11410,7 +12015,7 @@ func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
 	}{
 		{
 			description:               "reconcileFrontendIPConfigs should reconcile the zones for the new fip config",
-			service:                   getTestServiceDualStack("test", v1.ProtocolTCP, nil, 80),
+			service:                   k8sFx.Service().WithUID("test").WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).Build(),
 			existingFrontendIPConfigs: []*armnetwork.FrontendIPConfiguration{},
 			existingPIPV4:             &armnetwork.PublicIPAddress{Name: ptr.To("testCluster-atest"), Location: ptr.To("eastus")},
 			existingPIPV6:             &armnetwork.PublicIPAddress{Name: ptr.To("testCluster-atest-IPv6"), Location: ptr.To("eastus")},
@@ -11418,8 +12023,12 @@ func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
 			expectedDirty:             true,
 		},
 		{
-			description:               "reconcileFrontendIPConfigs should reconcile the zones for the new internal fip config",
-			service:                   getInternalTestServiceDualStack("test", 80),
+			description: "reconcileFrontendIPConfigs should reconcile the zones for the new internal fip config",
+			service: k8sFx.Service().
+				WithUID("test").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithInternalEnabled().
+				Build(),
 			existingFrontendIPConfigs: []*armnetwork.FrontendIPConfiguration{},
 			existingPIPV4:             &armnetwork.PublicIPAddress{Name: ptr.To("testCluster-atest"), Location: ptr.To("eastus")},
 			existingPIPV6:             &armnetwork.PublicIPAddress{Name: ptr.To("testCluster-atest-IPv6"), Location: ptr.To("eastus")},
@@ -11428,17 +12037,23 @@ func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
 			expectedDirty:             true,
 		},
 		{
-			description:  "reconcileFrontendIPConfigs should report an error if failed to get zones",
-			service:      getInternalTestServiceDualStack("test", 80),
+			description: "reconcileFrontendIPConfigs should report an error if failed to get zones",
+			service: k8sFx.Service().
+				WithUID("test").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithInternalEnabled().
+				Build(),
 			getZoneError: errors.New("get zone failed"),
 			expectedErr:  errors.New("get zone failed"),
 		},
 		{
 			description: "reconcileFrontendIPConfigs should use the nil zones of the existing frontend",
-			service: getTestServiceWithAnnotation("test", map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternalSubnet: "subnet",
-				consts.ServiceAnnotationLoadBalancerInternal:       consts.TrueAnnotationValue,
-			}, true, 80),
+			service: k8sFx.Service().
+				WithUID("test").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithInternalSubnet("subnet").
+				WithInternalEnabled().
+				Build(),
 			existingFrontendIPConfigs: []*armnetwork.FrontendIPConfiguration{
 				{
 					Name: ptr.To("atest1"),
@@ -11453,10 +12068,12 @@ func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
 		},
 		{
 			description: "reconcileFrontendIPConfigs should use the non-nil zones of the existing frontend",
-			service: getTestServiceWithAnnotation("test", map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternalSubnet: "subnet",
-				consts.ServiceAnnotationLoadBalancerInternal:       consts.TrueAnnotationValue,
-			}, true, 80),
+			service: k8sFx.Service().
+				WithUID("test").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithInternalSubnet("subnet").
+				WithInternalEnabled().
+				Build(),
 			existingFrontendIPConfigs: []*armnetwork.FrontendIPConfiguration{
 				{
 					Name: ptr.To("not-this-one"),
@@ -11482,7 +12099,11 @@ func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
 		},
 		{
 			description: "reconcileFrontendIPConfigs should reuse the existing private IP for internal services when subnet does not change",
-			service:     getInternalTestServiceDualStack("test", 80),
+			service: k8sFx.Service().
+				WithUID("test").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithInternalEnabled().
+				Build(),
 			status: &v1.LoadBalancerStatus{
 				Ingress: []v1.LoadBalancerIngress{
 					{IP: "1.2.3.4"},
@@ -11495,7 +12116,11 @@ func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
 		},
 		{
 			description: "reconcileFrontendIPConfigs should not reuse the existing private IP for internal services when subnet changes",
-			service:     getInternalTestServiceDualStack("test", 80),
+			service: k8sFx.Service().
+				WithUID("test").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithInternalEnabled().
+				Build(),
 			status: &v1.LoadBalancerStatus{
 				Ingress: []v1.LoadBalancerIngress{
 					{IP: "1.2.3.6"},
@@ -11577,6 +12202,8 @@ func TestReconcileFrontendIPConfigs(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	testcases := []struct {
 		desc          string
 		service       v1.Service
@@ -11590,7 +12217,7 @@ func TestReconcileFrontendIPConfigs(t *testing.T) {
 	}{
 		{
 			desc:    "DualStack Service reconciles existing FIPs and does not touch others, not dirty",
-			service: getTestServiceDualStack("test", v1.ProtocolTCP, nil, 80),
+			service: k8sFx.Service().WithUID("test").WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).Build(),
 			existingFIPs: []*armnetwork.FrontendIPConfiguration{
 				{
 					Name: ptr.To("fipV4"),
@@ -11719,7 +12346,7 @@ func TestReconcileFrontendIPConfigs(t *testing.T) {
 		},
 		{
 			desc:    "DualStack Service reconciles existing FIPs, wantLB == false, but an FIP ID is empty, should return error",
-			service: getTestServiceDualStack("test", v1.ProtocolTCP, nil, 80),
+			service: k8sFx.Service().WithUID("test").WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).Build(),
 			existingFIPs: []*armnetwork.FrontendIPConfiguration{
 				{
 					Name: ptr.To("atest"),
@@ -11745,7 +12372,7 @@ func TestReconcileFrontendIPConfigs(t *testing.T) {
 		},
 		{
 			desc:    "IPv6 Service with existing IPv4 FIP",
-			service: getTestService("test", v1.ProtocolTCP, nil, true, 80),
+			service: k8sFx.Service().WithUID("test").WithIPFamilies(v1.IPv6Protocol).Build(),
 			existingFIPs: []*armnetwork.FrontendIPConfiguration{
 				{
 					Name: ptr.To("fipV4"),
@@ -11851,11 +12478,12 @@ func TestReconcileIPSettings(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	testcases := []struct {
 		desc                     string
 		SKU                      string
 		pip                      *armnetwork.PublicIPAddress
-		service                  v1.Service
 		isIPv6                   bool
 		expectedChanged          bool
 		expectedIPVersion        armnetwork.IPVersion
@@ -11870,7 +12498,6 @@ func TestReconcileIPSettings(t *testing.T) {
 					PublicIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodStatic),
 				},
 			},
-			service:                  getTestService("test", v1.ProtocolTCP, nil, false, 80),
 			isIPv6:                   false,
 			expectedChanged:          false,
 			expectedIPVersion:        armnetwork.IPVersionIPv4,
@@ -11885,7 +12512,6 @@ func TestReconcileIPSettings(t *testing.T) {
 					PublicIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodStatic),
 				},
 			},
-			service:                  getTestService("test", v1.ProtocolTCP, nil, false, 80),
 			isIPv6:                   false,
 			expectedChanged:          true,
 			expectedIPVersion:        armnetwork.IPVersionIPv4,
@@ -11900,7 +12526,6 @@ func TestReconcileIPSettings(t *testing.T) {
 					PublicIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodDynamic),
 				},
 			},
-			service:                  getTestService("test", v1.ProtocolTCP, nil, true, 80),
 			isIPv6:                   true,
 			expectedChanged:          true,
 			expectedIPVersion:        armnetwork.IPVersionIPv6,
@@ -11915,7 +12540,6 @@ func TestReconcileIPSettings(t *testing.T) {
 					PublicIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodStatic),
 				},
 			},
-			service:                  getTestService("test", v1.ProtocolTCP, nil, true, 80),
 			isIPv6:                   true,
 			expectedChanged:          true,
 			expectedIPVersion:        armnetwork.IPVersionIPv6,
@@ -11928,7 +12552,7 @@ func TestReconcileIPSettings(t *testing.T) {
 			az.LoadBalancerSKU = tc.SKU
 			pip := tc.pip
 			pip.Name = ptr.To("pip")
-			service := tc.service
+			service := k8sFx.Service().Build()
 			changed := az.reconcileIPSettings(pip, &service, tc.isIPv6)
 			assert.Equal(t, tc.expectedChanged, changed)
 			assert.NotNil(t, pip.Properties)
@@ -12111,7 +12735,10 @@ func TestSafeDeleteLoadBalancer(t *testing.T) {
 					cloud.nodesWithCorrectLoadBalancerByPrimaryVMSet.Store(nodeName, sets.Empty{})
 				}
 			}
-			svc := getTestService("svc", v1.ProtocolTCP, nil, false, 80)
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("svc").
+				Build()
 			lb := armnetwork.LoadBalancer{
 				Name: ptr.To("test"),
 				Properties: &armnetwork.LoadBalancerPropertiesFormat{
@@ -12174,18 +12801,23 @@ func TestGetEligibleLoadBalancers(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	for _, tc := range []struct {
 		description string
 		lbConfigs   []config.MultipleStandardLoadBalancerConfiguration
 		svc         v1.Service
 		namespace   *v1.Namespace
-		labels      map[string]string
 		expectedLBs []string
 		expectedErr error
 	}{
 		{
 			description: "should respect service annotation",
-			svc:         getTestService("test", v1.ProtocolTCP, map[string]string{consts.ServiceAnnotationLoadBalancerConfigurations: "A ,b"}, false),
+			svc: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "A ,b").
+				Build(),
 			lbConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "a",
@@ -12200,7 +12832,11 @@ func TestGetEligibleLoadBalancers(t *testing.T) {
 		},
 		{
 			description: "should report an error if a service selects a load balancer that is not defined in the configuration",
-			svc:         getTestService("test", v1.ProtocolTCP, map[string]string{consts.ServiceAnnotationLoadBalancerConfigurations: "b"}, false),
+			svc: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "b").
+				Build(),
 			lbConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "a",
@@ -12215,7 +12851,10 @@ func TestGetEligibleLoadBalancers(t *testing.T) {
 		},
 		{
 			description: "should respect namespace selector",
-			svc:         getTestService("test", v1.ProtocolTCP, nil, false),
+			svc: k8sFx.Service().
+				WithNamespace("ns1").
+				WithName("test").
+				Build(),
 			lbConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "a",
@@ -12248,8 +12887,11 @@ func TestGetEligibleLoadBalancers(t *testing.T) {
 		},
 		{
 			description: "should respect label selector",
-			svc:         getTestService("test", v1.ProtocolTCP, nil, false),
-			labels:      map[string]string{"k2": "v2", "k3": "v3"},
+			svc: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test").
+				WithLabels(map[string]string{"k2": "v2", "k3": "v3"}).
+				Build(),
 			lbConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "a",
@@ -12276,8 +12918,11 @@ func TestGetEligibleLoadBalancers(t *testing.T) {
 		},
 		{
 			description: "should put the service to the load balancers that does not have label/namespace selector if there is no other choice",
-			svc:         getTestService("test", v1.ProtocolTCP, nil, false),
-			labels:      map[string]string{"k2": "v2", "k3": "v3"},
+			svc: k8sFx.Service().
+				WithNamespace("ns1").
+				WithName("test").
+				WithLabels(map[string]string{"k2": "v2", "k3": "v3"}).
+				Build(),
 			namespace: &v1.Namespace{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:   "ns1",
@@ -12310,8 +12955,12 @@ func TestGetEligibleLoadBalancers(t *testing.T) {
 		},
 		{
 			description: "should return the intersection of annotation, namespace and label selector",
-			svc:         getTestService("test", v1.ProtocolTCP, map[string]string{consts.ServiceAnnotationLoadBalancerConfigurations: "a,b"}, false),
-			labels:      map[string]string{"k2": "v2"},
+			svc: k8sFx.Service().
+				WithNamespace("ns1").
+				WithName("test").
+				WithLabels(map[string]string{"k2": "v2"}).
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "a,b").
+				Build(),
 			lbConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "a",
@@ -12363,7 +13012,11 @@ func TestGetEligibleLoadBalancers(t *testing.T) {
 		},
 		{
 			description: "should return an error if there is no matching lb config",
-			svc:         getTestService("test", v1.ProtocolTCP, map[string]string{consts.ServiceAnnotationLoadBalancerConfigurations: "a,b,c"}, false),
+			svc: k8sFx.Service().
+				WithNamespace("ns1").
+				WithName("test").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "a,b,c").
+				Build(),
 			lbConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "a",
@@ -12419,7 +13072,10 @@ func TestGetEligibleLoadBalancers(t *testing.T) {
 		},
 		{
 			description: "should report an error if failed to convert label selector as a selector",
-			svc:         getTestService("test", v1.ProtocolTCP, nil, false),
+			svc: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test").
+				Build(),
 			lbConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "a",
@@ -12441,7 +13097,10 @@ func TestGetEligibleLoadBalancers(t *testing.T) {
 		},
 		{
 			description: "should report an error if failed to convert namespace selector as a selector",
-			svc:         getTestService("test", v1.ProtocolTCP, nil, false),
+			svc: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test").
+				Build(),
 			lbConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "a",
@@ -12463,7 +13122,11 @@ func TestGetEligibleLoadBalancers(t *testing.T) {
 		},
 		{
 			description: "should respect allowServicePlacement flag",
-			svc:         getTestService("test", v1.ProtocolTCP, map[string]string{consts.ServiceAnnotationLoadBalancerConfigurations: "a,c"}, false),
+			svc: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerConfigurations, "a,c").
+				Build(),
 			lbConfigs: []config.MultipleStandardLoadBalancerConfiguration{
 				{
 					Name: "a",
@@ -12496,12 +13159,6 @@ func TestGetEligibleLoadBalancers(t *testing.T) {
 			az.MultipleStandardLoadBalancerConfigurations = tc.lbConfigs
 			if tc.namespace != nil {
 				az.KubeClient = fake.NewSimpleClientset(tc.namespace)
-			}
-			if tc.namespace != nil {
-				tc.svc.Namespace = tc.namespace.Name
-			}
-			if tc.labels != nil {
-				tc.svc.Labels = tc.labels
 			}
 
 			lbs, err := az.getEligibleLoadBalancersForService(context.TODO(), &tc.svc)
@@ -13495,13 +14152,15 @@ func TestGetAzureLoadBalancerName(t *testing.T) {
 			}
 
 			az.LoadBalancerName = c.lbName
-			svc := getTestService("test", v1.ProtocolTCP, c.serviceAnnotation, false)
-			if c.specLBIP != "" {
-				svc.Spec.LoadBalancerIP = c.specLBIP
-			}
-			if c.serviceLabel != nil {
-				svc.Labels = c.serviceLabel
-			}
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test").
+				WithUID("test").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAnnotations(c.serviceAnnotation).
+				WithLabels(c.serviceLabel).
+				WithSpecLoadBalancerIP(c.specLBIP).
+				Build()
 			existingLBs := c.existingLBs
 			if existingLBs == nil {
 				existingLBs = []*armnetwork.LoadBalancer{}
@@ -13832,7 +14491,11 @@ func TestReconcileMultipleStandardLoadBalancerConfigurations(t *testing.T) {
 				}
 			}
 
-			svc := getTestService("test", v1.ProtocolTCP, nil, false)
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test").
+				WithUID("test").
+				Build()
 			err := az.reconcileMultipleStandardLoadBalancerConfigurations(context.TODO(), existingLBs, &svc, "kubernetes", existingLBs, tc.nodes)
 			assert.Equal(t, err, tc.expectedErr)
 
@@ -13994,91 +14657,53 @@ func TestServiceOwnsFrontendIP(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	fx := fixture.NewFixture()
+	azureFx := fx.Azure()
+	k8sFx := fx.Kubernetes()
+
 	testCases := []struct {
 		desc                 string
 		existingPIPs         []*armnetwork.PublicIPAddress
 		fip                  *armnetwork.FrontendIPConfiguration
-		service              *v1.Service
+		service              v1.Service
 		isOwned              bool
 		isPrimary            bool
 		expectedFIPIPVersion armnetwork.IPVersion
 		listError            error
 	}{
 		{
-			desc: "serviceOwnsFrontendIP should detect the primary service",
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: types.UID("uid"),
-				},
-			},
+			desc:    "serviceOwnsFrontendIP should return false for a nil frontend",
+			fip:     nil,
+			service: k8sFx.Service().Build(),
+		},
+		{
+			desc:      "serviceOwnsFrontendIP should detect the primary service",
+			fip:       azureFx.FrontendIPConfig("auid").Build(),
+			service:   k8sFx.Service().WithUID("uid").Build(),
 			isOwned:   true,
 			isPrimary: true,
 		},
 		{
-			desc: "serviceOwnsFrontendIP should return false if the secondary external service doesn't set it's loadBalancer IP",
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: types.UID("secondary"),
-				},
-			},
+			desc:    "serviceOwnsFrontendIP should return false if the secondary external service doesn't set it's loadBalancer IP",
+			fip:     azureFx.FrontendIPConfig("auid").Build(),
+			service: k8sFx.Service().WithUID("secondary").Build(),
 		},
 		{
 			desc: "serviceOwnsFrontendIP should report a not found error if there is no public IP " +
 				"found according to the external service's loadBalancer IP but do not return the error",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					ID: ptr.To("pip"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress: ptr.To("4.3.2.1"),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip").WithID("pip").WithAddress("4.3.2.1").Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("pip"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID:         types.UID("secondary"),
-					Annotations: map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "1.2.3.4"},
-				},
-			},
+			fip:     azureFx.FrontendIPConfig("auid").WithPublicIPID("pip").Build(),
+			service: k8sFx.Service().WithUID("secondary").WithLoadBalancerIP(v1.IPv4Protocol, "1.2.3.4").Build(),
 		},
 		{
 			desc: "serviceOwnsFrontendIP should return correct FIP IP version",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					ID: ptr.To("pip"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress:              ptr.To("4.3.2.1"),
-						PublicIPAddressVersion: to.Ptr(armnetwork.IPVersionIPv4),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip").WithID("pip").WithAddress("4.3.2.1").WithIPVersion(armnetwork.IPVersionIPv4).Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("pip"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID:         types.UID("secondary"),
-					Annotations: map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "4.3.2.1"},
-				},
-			},
+			fip:                  azureFx.FrontendIPConfig("auid").WithPublicIPID("pip").Build(),
+			service:              k8sFx.Service().WithUID("secondary").WithLoadBalancerIP(v1.IPv4Protocol, "4.3.2.1").Build(),
 			expectedFIPIPVersion: armnetwork.IPVersionIPv4,
 			isOwned:              true,
 		},
@@ -14086,214 +14711,84 @@ func TestServiceOwnsFrontendIP(t *testing.T) {
 			desc: "serviceOwnsFrontendIP should return false if there is a mismatch between the PIP's ID and " +
 				"the counterpart on the frontend IP config",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					ID: ptr.To("pip"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress: ptr.To("4.3.2.1"),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip").WithID("pip").WithAddress("4.3.2.1").Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("pip1"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID:         types.UID("secondary"),
-					Annotations: map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "4.3.2.1"},
-				},
-			},
+			fip:     azureFx.FrontendIPConfig("auid").WithPublicIPID("pip1").Build(),
+			service: k8sFx.Service().WithUID("secondary").WithLoadBalancerIP(v1.IPv4Protocol, "4.3.2.1").Build(),
 		},
 		{
 			desc: "serviceOwnsFrontendIP should return false if there is no public IP address in the frontend IP config",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					ID: ptr.To("pip"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress: ptr.To("4.3.2.1"),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip").WithID("pip").WithAddress("4.3.2.1").Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPPrefix: &armnetwork.SubResource{
-						ID: ptr.To("pip1"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: types.UID("secondary"),
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "4.3.2.1",
-					},
-				},
-			},
+			fip:     azureFx.FrontendIPConfig("auid").WithPublicIPPrefixID("pip1").Build(),
+			service: k8sFx.Service().WithUID("secondary").WithLoadBalancerIP(v1.IPv4Protocol, "4.3.2.1").Build(),
 		},
 		{
-			desc: "serviceOwnsFrontendIP should not list public IPs for non-public LoadBalancer IP during flipped cleanup",
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("pip"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: types.UID("secondary"),
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "10.0.0.5",
-					},
-				},
-			},
+			desc:    "serviceOwnsFrontendIP should not list public IPs for non-public LoadBalancer IP during flipped cleanup",
+			fip:     azureFx.FrontendIPConfig("auid").WithPublicIPID("pip").Build(),
+			service: k8sFx.Service().WithUID("secondary").WithLoadBalancerIP(v1.IPv4Protocol, "10.0.0.5").Build(),
 		},
 		{
 			desc: "serviceOwnsFrontendIP should detect the secondary external service",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					ID: ptr.To("pip"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress: ptr.To("4.3.2.1"),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip").WithID("pip").WithAddress("4.3.2.1").Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("pip"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: types.UID("secondary"),
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "4.3.2.1",
-						consts.ServiceAnnotationLoadBalancerIPDualStack[true]:  "fd00::eef0",
-					},
-				},
-			},
+			fip: azureFx.FrontendIPConfig("auid").WithPublicIPID("pip").Build(),
+			service: k8sFx.Service().WithUID("secondary").
+				WithLoadBalancerIP(v1.IPv4Protocol, "4.3.2.1").
+				WithLoadBalancerIP(v1.IPv6Protocol, "fd00::eef0").
+				Build(),
 			isOwned: true,
 		},
 		{
 			desc: "serviceOwnsFrontendIP should detect the secondary external service dual-stack",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					Name: ptr.To("pip"),
-					ID:   ptr.To("pip"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						PublicIPAddressVersion: to.Ptr(armnetwork.IPVersionIPv4),
-						IPAddress:              ptr.To("4.3.2.1"),
-					},
-				},
-				{
-					Name: ptr.To("pip1"),
-					ID:   ptr.To("pip1"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						PublicIPAddressVersion: to.Ptr(armnetwork.IPVersionIPv6),
-						IPAddress:              ptr.To("2603:1030::eef0"),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip").WithID("pip").WithAddress("4.3.2.1").WithIPVersion(armnetwork.IPVersionIPv4).Build()),
+				ptr.To(azureFx.PublicIPAddress("pip1").WithID("pip1").WithAddress("2603:1030::eef0").WithIPVersion(armnetwork.IPVersionIPv6).Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-							PublicIPAddressVersion: to.Ptr(armnetwork.IPVersionIPv6),
-						},
-						ID: ptr.To("pip1"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: types.UID("secondary"),
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "4.3.2.1",
-						consts.ServiceAnnotationLoadBalancerIPDualStack[true]:  "2603:1030::eef0",
-					},
-				},
-			},
+			fip: azureFx.FrontendIPConfig("auid").
+				WithPublicIP(ptr.To(azureFx.PublicIPAddress("pip1").WithID("pip1").WithIPVersion(armnetwork.IPVersionIPv6).Build())).
+				Build(),
+			service: k8sFx.Service().WithUID("secondary").
+				WithLoadBalancerIP(v1.IPv4Protocol, "4.3.2.1").
+				WithLoadBalancerIP(v1.IPv6Protocol, "2603:1030::eef0").
+				Build(),
 			isOwned:   true,
 			isPrimary: false,
 		},
 		{
 			desc: "serviceOwnsFrontendIP should detect the secondary internal service",
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PrivateIPAddress: ptr.To("4.3.2.1"),
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: types.UID("secondary"),
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerInternal:           "true",
-						consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "4.3.2.1",
-					},
-				},
-			},
+			fip:  azureFx.FrontendIPConfig("auid").WithPrivateIP("4.3.2.1").Build(),
+			service: k8sFx.Service().WithUID("secondary").
+				WithInternalEnabled().
+				WithLoadBalancerIP(v1.IPv4Protocol, "4.3.2.1").
+				Build(),
 			isOwned: true,
 		},
 		{
 			desc: "serviceOwnsFrontendIP should detect the secondary internal service - dualstack",
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PrivateIPAddress: ptr.To("fd00::eef0"),
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: types.UID("secondary"),
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerInternal:           "true",
-						consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "4.3.2.1",
-						consts.ServiceAnnotationLoadBalancerIPDualStack[true]:  "fd00::eef0",
-					},
-				},
-			},
+			fip:  azureFx.FrontendIPConfig("auid").WithPrivateIP("fd00::eef0").Build(),
+			service: k8sFx.Service().WithUID("secondary").
+				WithInternalEnabled().
+				WithLoadBalancerIP(v1.IPv4Protocol, "4.3.2.1").
+				WithLoadBalancerIP(v1.IPv6Protocol, "fd00::eef0").
+				Build(),
 			isOwned: true,
 		},
 		{
 			desc:      "serviceOwnsFrontendIP should return false if failed to find matched pip by name",
-			service:   &v1.Service{},
+			service:   k8sFx.Service().WithPIPName(v1.IPv4Protocol, "pip1").Build(),
+			fip:       azureFx.FrontendIPConfig("test").WithPublicIPID("pip1").Build(),
 			listError: &azcore.ResponseError{ErrorCode: "error"},
 		},
 		{
-			desc: "serviceOwnsFrontnedIP should support search pip by name",
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					Annotations: map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "pip1"},
-				},
-			},
+			desc:    "serviceOwnsFrontnedIP should support search pip by name",
+			service: k8sFx.Service().WithPIPName(v1.IPv4Protocol, "pip1").Build(),
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					Name: ptr.To("pip1"),
-					ID:   ptr.To("pip1"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress: ptr.To("1.2.3.4"),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip1").WithID("pip1").WithAddress("1.2.3.4").Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("test"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("pip1"),
-					},
-				},
-			},
+			fip:     azureFx.FrontendIPConfig("test").WithPublicIPID("pip1").Build(),
 			isOwned: true,
 		},
 	}
@@ -14302,11 +14797,16 @@ func TestServiceOwnsFrontendIP(t *testing.T) {
 		test := test
 		t.Run(test.desc, func(t *testing.T) {
 			cloud := GetTestCloud(ctrl)
-			if test.existingPIPs != nil {
+			if test.existingPIPs != nil || test.listError != nil {
 				mockPIPsClient := cloud.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface)
-				mockPIPsClient.EXPECT().List(gomock.Any(), "rg").Return(test.existingPIPs, test.listError).MaxTimes(2)
+				listCall := mockPIPsClient.EXPECT().List(gomock.Any(), "rg").Return(test.existingPIPs, test.listError)
+				if test.listError != nil {
+					listCall.Times(1)
+				} else {
+					listCall.MaxTimes(2)
+				}
 			}
-			isOwned, isPrimary, fipIPVersion := cloud.serviceOwnsFrontendIP(context.TODO(), test.fip, test.service)
+			isOwned, isPrimary, fipIPVersion := cloud.serviceOwnsFrontendIP(context.TODO(), test.fip, &test.service)
 			if test.expectedFIPIPVersion != "" {
 				assert.Equal(t, test.expectedFIPIPVersion, *fipIPVersion)
 			}
@@ -14320,66 +14820,61 @@ func TestFindFrontendIPConfigsOfService(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	fx := fixture.NewFixture()
+	azureFx := fx.Azure()
+	k8sFx := fx.Kubernetes()
+
 	testCases := []struct {
-		desc         string
-		existingPIPs []*armnetwork.PublicIPAddress
-		fip          *armnetwork.FrontendIPConfiguration
-		service      *v1.Service
-		isIPv6       bool
+		desc               string
+		existingPIPs       []*armnetwork.PublicIPAddress
+		fip                *armnetwork.FrontendIPConfiguration
+		service            v1.Service
+		isIPv6             bool
+		wantPIPAnnotations map[string]string
 	}{
 		{
 			desc: "config works for ipv6 service",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					Name: ptr.To("pip1"),
-					ID:   ptr.To("pip1"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress:              ptr.To("fd00::eef0"),
-						PublicIPAddressVersion: to.Ptr(armnetwork.IPVersionIPv6),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip1").WithID("pip1").WithAddress("fd00::eef0").WithIPVersion(armnetwork.IPVersionIPv6).Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("pip1"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID:         types.UID("secondary"),
-					Annotations: map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "pip1"},
-				},
-			},
+			fip: azureFx.FrontendIPConfig("auid").WithPublicIPID("pip1").Build(),
+			service: k8sFx.Service().WithUID("secondary").
+				WithIPFamilies(v1.IPv6Protocol).
+				WithPIPName(v1.IPv6Protocol, "pip1").
+				Build(),
 			isIPv6: true,
 		},
 		{
 			desc: "config works for ipv4 service",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					Name: ptr.To("pip1"),
-					ID:   ptr.To("pip1"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress:              ptr.To("4.3.2.1"),
-						PublicIPAddressVersion: to.Ptr(armnetwork.IPVersionIPv4),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip1").WithID("pip1").WithAddress("4.3.2.1").WithIPVersion(armnetwork.IPVersionIPv4).Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("pip1"),
-					},
-				},
+			fip: azureFx.FrontendIPConfig("auid").WithPublicIPID("pip1").Build(),
+			service: k8sFx.Service().WithUID("secondary").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPIPName(v1.IPv4Protocol, "pip1").
+				Build(),
+		},
+		{
+			desc: "secondary dual-stack Service uses the matched IPv6 PIP even without an IPv6 frontend suffix",
+			existingPIPs: []*armnetwork.PublicIPAddress{
+				ptr.To(azureFx.PublicIPAddress("pip-v4").WithID("pip-id-v4").WithAddress("4.3.2.1").WithIPVersion(armnetwork.IPVersionIPv4).Build()),
+				ptr.To(azureFx.PublicIPAddress("shared-pip").
+					WithID("pip-id").
+					WithAddress("fd00::eef0").
+					WithIPVersion(armnetwork.IPVersionIPv6).
+					Build()),
 			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID:         types.UID("secondary"),
-					Annotations: map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "pip1"},
-				},
+			fip: azureFx.FrontendIPConfig("auid").WithPublicIPID("pip-id").Build(),
+			service: k8sFx.Service().WithUID("secondary").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPIPName(v1.IPv6Protocol, "shared-pip").
+				WithPIPName(v1.IPv4Protocol, "pip-v4").
+				Build(),
+			isIPv6: true,
+			wantPIPAnnotations: map[string]string{
+				consts.ServiceAnnotationPIPNameDualStack[false]: "pip-v4",
+				consts.ServiceAnnotationPIPNameDualStack[true]:  "shared-pip",
 			},
 		},
 	}
@@ -14387,12 +14882,15 @@ func TestFindFrontendIPConfigsOfService(t *testing.T) {
 	for _, test := range testCases {
 		test := test
 		t.Run(test.desc, func(t *testing.T) {
+			for key, want := range test.wantPIPAnnotations {
+				assert.Equal(t, want, test.service.Annotations[key], "unexpected value for annotation %s", key)
+			}
 			cloud := GetTestCloud(ctrl)
 			if test.existingPIPs != nil {
 				mockPIPsClient := cloud.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface)
 				mockPIPsClient.EXPECT().List(gomock.Any(), "rg").Return(test.existingPIPs, nil).MaxTimes(2)
 			}
-			configs, err := cloud.findFrontendIPConfigsOfService(context.TODO(), []*armnetwork.FrontendIPConfiguration{test.fip}, test.service)
+			configs, err := cloud.findFrontendIPConfigsOfService(context.TODO(), []*armnetwork.FrontendIPConfiguration{test.fip}, &test.service)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -14940,7 +15438,10 @@ func TestReconcileMultipleStandardLoadBalancerNodes(t *testing.T) {
 			}
 			az.LoadBalancerBackendPool = newBackendPoolTypeNodeIP(az)
 			az.MultipleStandardLoadBalancerConfigurations = tc.existingLBConfigs
-			svc := getTestService("test", v1.ProtocolTCP, nil, false)
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test").
+				Build()
 			_ = az.reconcileMultipleStandardLoadBalancerBackendNodes(context.TODO(), "kubernetes", tc.lbName, tc.existingLBs, &svc, tc.existingNodes, tc.init)
 
 			expectedLBToNodesMap := make(map[string]*utilsets.IgnoreCaseSet)
@@ -15052,7 +15553,10 @@ func TestReconcileBackendPoolHosts(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	svc := getTestService("test", v1.ProtocolTCP, nil, false)
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("test").
+		Build()
 	lbBackendPoolIDs := map[bool]string{false: "id"}
 	clusterName := "kubernetes"
 	ips := []string{"10.0.0.1"}
@@ -15731,6 +16235,8 @@ func TestRemoveStaleServiceLBResources(t *testing.T) {
 }
 
 func TestRemoveServiceFromLB(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	const (
 		fipName = "atest1"
 		fipID   = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/loadBalancers/lb1/frontendIPConfigurations/atest1"
@@ -16011,10 +16517,16 @@ func TestRemoveServiceFromLB(t *testing.T) {
 				mockPLSRepo.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(notExistPLS, nil).MaxTimes(1)
 			}
 
-			svc := getTestService("test1", v1.ProtocolTCP, nil, false, 81)
+			serviceFixture := k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test1").
+				WithUID("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(k8sFx.TCPPort(81))
 			if tc.local {
-				svc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
+				serviceFixture.WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal)
 			}
+			svc := serviceFixture.Build()
 
 			lbs, deletedPLS, err := cloud.removeServiceFromLB(
 				context.TODO(), tc.existingLB, existingLBs, testClusterName, &svc, []*v1.Node{}, tc.fipConfigs,

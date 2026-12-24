@@ -162,6 +162,9 @@ type Config struct {
 	RouteUpdateIntervalInSeconds int `json:"routeUpdateIntervalInSeconds,omitempty" yaml:"routeUpdateIntervalInSeconds,omitempty"`
 	// LoadBalancerBackendPoolUpdateIntervalInSeconds is the interval for updating load balancer backend pool of local services. Default is 30 seconds.
 	LoadBalancerBackendPoolUpdateIntervalInSeconds int `json:"loadBalancerBackendPoolUpdateIntervalInSeconds,omitempty" yaml:"loadBalancerBackendPoolUpdateIntervalInSeconds,omitempty"`
+	// LoadBalancerBackendPoolUpdateMaxRetries is the maximum number of retries for a failed backend pool update operation of local services.
+	// nil = use default (3), 0 = disable retry. The total attempts = 1 + maxRetries.
+	LoadBalancerBackendPoolUpdateMaxRetries *int `json:"loadBalancerBackendPoolUpdateMaxRetries,omitempty" yaml:"loadBalancerBackendPoolUpdateMaxRetries,omitempty"`
 
 	// ClusterServiceLoadBalancerHealthProbeMode determines the health probe mode for cluster service load balancer.
 	// Supported values are `shared` and `servicenodeport`.
@@ -175,6 +178,13 @@ type Config struct {
 
 	// ServiceGatewayEnabled indicates whether the service gateway is enabled for the cluster.
 	ServiceGatewayEnabled bool `json:"serviceGatewayEnabled,omitempty" yaml:"serviceGatewayEnabled,omitempty"`
+	// ServiceGatewayLocationsUpdateIntervalInMilliseconds is the minimum time between consecutive
+	// ServiceGateway address-location updates sent to NRP, from the end of one to the start of the next.
+	// Changes that arrive in between are batched into the next update. 0 or unset uses the default of
+	// 400 milliseconds. Setting this to [consts.DisabledServiceGatewayLocationsUpdateIntervalInMilliseconds]
+	// requests no additional spacing, without changing retry backoff. Other negative values fail
+	// ServiceGateway startup.
+	ServiceGatewayLocationsUpdateIntervalInMilliseconds int `json:"serviceGatewayLocationsUpdateIntervalInMilliseconds,omitempty" yaml:"serviceGatewayLocationsUpdateIntervalInMilliseconds,omitempty"`
 
 	// NodeInstanceNotFoundGracePeriodInSeconds is the period, measured from a node's
 	// creation timestamp, during which a node whose backing VM/VMSS instance is not yet

@@ -25,7 +25,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v9"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v12"
 	"github.com/stretchr/testify/assert"
 
 	"go.uber.org/mock/gomock"
@@ -33,6 +33,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/cloud-provider-azure/internal/testutil/fixture"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/backendaddresspoolclient/mock_backendaddresspoolclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/loadbalancerclient/mock_loadbalancerclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipaddressclient/mock_publicipaddressclient"
@@ -271,11 +272,12 @@ func TestDeleteLBBackendPool(t *testing.T) {
 }
 
 func TestMigrateToIPBasedBackendPoolAndWaitForCompletion(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
+	const clusterRG, customLBRG = "cluster-rg", "custom-lb-rg"
 
 	for _, tc := range []struct {
 		desc                  string
+		lbResourceGroup       string
+		expectedResourceGroup string
 		migrationError        error
 		backendPool           *armnetwork.BackendAddressPool
 		backendPoolAfterRetry *armnetwork.BackendAddressPool
@@ -283,17 +285,20 @@ func TestMigrateToIPBasedBackendPoolAndWaitForCompletion(t *testing.T) {
 		expectedError         error
 	}{
 		{
-			desc:           "MigrateToIPBasedBackendPoolAndWaitForCompletion should return the error if the migration fails",
-			migrationError: &azcore.ResponseError{ErrorCode: "error"},
-			expectedError:  &azcore.ResponseError{ErrorCode: "error"},
+			desc:                  "MigrateToIPBasedBackendPoolAndWaitForCompletion should return the error if the migration fails",
+			expectedResourceGroup: clusterRG,
+			migrationError:        &azcore.ResponseError{ErrorCode: "error"},
+			expectedError:         &azcore.ResponseError{ErrorCode: "error"},
 		},
 		{
-			desc:                "MigrateToIPBasedBackendPoolAndWaitForCompletion should return the error if failed to get the backend pool",
-			getBackendPoolError: &azcore.ResponseError{ErrorCode: "error"},
-			expectedError:       &azcore.ResponseError{ErrorCode: "error"},
+			desc:                  "MigrateToIPBasedBackendPoolAndWaitForCompletion should return the error if failed to get the backend pool",
+			expectedResourceGroup: clusterRG,
+			getBackendPoolError:   &azcore.ResponseError{ErrorCode: "error"},
+			expectedError:         &azcore.ResponseError{ErrorCode: "error"},
 		},
 		{
-			desc: "MigrateToIPBasedBackendPoolAndWaitForCompletion should retry if the number IPs on the backend pool is not expected",
+			desc:                  "MigrateToIPBasedBackendPoolAndWaitForCompletion should retry if the number IPs on the backend pool is not expected",
+			expectedResourceGroup: clusterRG,
 			backendPool: &armnetwork.BackendAddressPool{
 				Name: ptr.To(testClusterName),
 				Properties: &armnetwork.BackendAddressPoolPropertiesFormat{
@@ -324,18 +329,27 @@ func TestMigrateToIPBasedBackendPoolAndWaitForCompletion(t *testing.T) {
 				},
 			},
 		},
+		{
+			desc:                  "MigrateToIPBasedBackendPoolAndWaitForCompletion should use the configured load balancer resource group for migration and polling",
+			lbResourceGroup:       customLBRG,
+			expectedResourceGroup: customLBRG,
+			backendPool:           buildTestLoadBalancerBackendPoolWithIPs(testClusterName, []string{"1.2.3.4", "2.3.4.5"}),
+		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
 			az := GetTestCloud(ctrl)
+			az.ResourceGroup = clusterRG
+			az.LoadBalancerResourceGroup = tc.lbResourceGroup
 			lbClient := az.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
-			lbClient.EXPECT().MigrateToIPBased(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(armnetwork.LoadBalancersClientMigrateToIPBasedResponse{}, tc.migrationError)
+			lbClient.EXPECT().MigrateToIPBased(gomock.Any(), tc.expectedResourceGroup, testClusterName, gomock.Any()).Return(armnetwork.LoadBalancersClientMigrateToIPBasedResponse{}, tc.migrationError)
 			backendPoolClient := az.NetworkClientFactory.GetBackendAddressPoolClient().(*mock_backendaddresspoolclient.MockInterface)
 
 			if tc.migrationError == nil {
-				backendPoolClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(tc.backendPool, tc.getBackendPoolError)
+				backendPoolClient.EXPECT().Get(gomock.Any(), tc.expectedResourceGroup, testClusterName, testClusterName).Return(tc.backendPool, tc.getBackendPoolError)
 			}
 			if tc.backendPoolAfterRetry != nil {
-				backendPoolClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(tc.backendPoolAfterRetry, nil)
+				backendPoolClient.EXPECT().Get(gomock.Any(), tc.expectedResourceGroup, testClusterName, testClusterName).Return(tc.backendPoolAfterRetry, nil)
 			}
 
 			lbName := testClusterName
@@ -447,7 +461,7 @@ func TestServiceOwnsRuleSharedProbe(t *testing.T) {
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
 			az := GetTestCloud(ctrl)
-			svc := getTestService("test", v1.ProtocolTCP, nil, false)
+			svc := fixture.NewFixture().Kubernetes().Service().WithUID("test").Build()
 			assert.True(t, az.serviceOwnsRule(&svc, consts.SharedProbeName))
 		})
 	}
