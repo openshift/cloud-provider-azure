@@ -21,8 +21,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	v1 "k8s.io/api/core/v1"
 
+	"sigs.k8s.io/cloud-provider-azure/internal/testutil/fixture"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/servicegateway"
 )
 
@@ -33,7 +33,7 @@ func TestCloudSelectsStableServiceGatewayLoadBalancer(t *testing.T) {
 	assert.Same(t, az, legacy)
 
 	az.ServiceGatewayEnabled = true
-	az.serviceGatewayRuntime = servicegateway.NewRuntime(az.Config, nil, nil)
+	az.serviceGatewayRuntime = servicegateway.NewRuntime(az.Config, nil, nil, nil, nil)
 	first, supported := az.LoadBalancer()
 	assert.True(t, supported)
 	assert.NotSame(t, az, first)
@@ -44,9 +44,9 @@ func TestCloudSelectsStableServiceGatewayLoadBalancer(t *testing.T) {
 
 func TestServiceGatewayLoadBalancerRequiresRuntimeInitialization(t *testing.T) {
 	az := &Cloud{Config: *serviceGatewayConfig()}
-	az.serviceGatewayRuntime = servicegateway.NewRuntime(az.Config, nil, nil)
+	az.serviceGatewayRuntime = servicegateway.NewRuntime(az.Config, nil, nil, nil, nil)
 	loadBalancer, _ := az.LoadBalancer()
-	service := getTestService("servicegateway-not-started", v1.ProtocolTCP, nil, false, 80)
+	service := fixture.NewFixture().Kubernetes().Service().Build()
 
 	status, err := loadBalancer.EnsureLoadBalancer(context.Background(), testClusterName, &service, nil)
 	assert.EqualError(t, err, "ServiceGateway LoadBalancer is not initialized")
